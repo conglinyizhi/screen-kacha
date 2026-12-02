@@ -21,6 +21,10 @@ fn err_page(code : String) -> String {
       (
         "服务操作失败", "systemctl 调用返回了非零退出码。可以用 systemctl --user status screen-kacha 看看状态。",
       )
+    "dnd" =>
+      (
+        "改不了勿扰设置", "写 ~/.config/plasmanotifyrc 失败，多半是这台机器上没有 kwriteconfig6（不是 KDE 桌面），或者文件不可写。屏幕共享时的勿扰行为由 xdg-desktop-portal-kde 控制，也可以在系统设置的「通知」里手动改。",
+      )
     _ =>
       (
         "screen-kacha 出错了", "托盘遇到了一个没有预置说明的错误，请查看 journalctl --user -u screen-kacha-tray 的日志。",

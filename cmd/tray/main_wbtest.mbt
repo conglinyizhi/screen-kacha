@@ -86,3 +86,45 @@ test "port_file_path follows XDG_STATE_HOME" {
   )
   assert_eq(port_file_path_with(None, None), None)
 }
+
+///|
+/// kreadconfig6 只输出 true / false。首尾空白（包括那个换行）要吃掉，
+/// 大小写不计较 —— 手改过 plasmanotifyrc 的人写成 `True` 也能认。
+test "勿扰开关解析：true 和 false 都认" {
+  assert_eq(parse_plasma_flag("true"), Some(true))
+  assert_eq(parse_plasma_flag("false"), Some(false))
+  assert_eq(parse_plasma_flag("true\n"), Some(true))
+  assert_eq(parse_plasma_flag("  false  \n"), Some(false))
+  assert_eq(parse_plasma_flag("True\n"), Some(true))
+  assert_eq(parse_plasma_flag("FALSE"), Some(false))
+}
+
+///|
+/// 空输出有两种来源：kreadconfig6 没装（非 KDE 机器），或者 key 不存在。
+/// 两种都返回 None，由调用方按 Plasma 默认值处理，不在这里替它决定。
+test "勿扰开关解析：空输出返回 None" {
+  assert_true(parse_plasma_flag("") is None)
+  assert_true(parse_plasma_flag("\n") is None)
+  assert_true(parse_plasma_flag("   \n\t") is None)
+}
+
+///|
+/// 垃圾输出不能被当成 true 或 false 的一种。判错方向都比判错值严重：
+/// 把「读不懂」当成 true，菜单就会显示成「没动过设置」，实际状态没人知道。
+test "勿扰开关解析：垃圾输出返回 None" {
+  assert_true(parse_plasma_flag("yes") is None)
+  assert_true(parse_plasma_flag("1") is None)
+  assert_true(parse_plasma_flag("tru") is None)
+  assert_true(parse_plasma_flag("false\nbanner") is None)
+  assert_true(parse_plasma_flag("kreadconfig6: command not found") is None)
+}
+
+///|
+/// 读不到时的策略是「按 Plasma 默认值 true」：菜单不勾，表示没动过设置。
+/// 反过来说，读得到就老实照抄，别拿默认值盖掉用户的选择。
+test "勿扰开关：读不到时按 Plasma 默认值，读得到时照抄" {
+  assert_true(dnd_value_or_default(""))
+  assert_true(dnd_value_or_default("垃圾"))
+  assert_true(dnd_value_or_default("true\n"))
+  assert_false(dnd_value_or_default("false\n"))
+}

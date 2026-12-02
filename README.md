@@ -259,6 +259,19 @@ screen-kacha.service`，再用 `--no-block` 停掉托盘自己。两个 unit 都
 systemctl --user start screen-kacha-tray
 ```
 
+菜单里的**共享屏幕时不进勿扰模式**改的是 Plasma 自己的设置，跟本项目无关：KDE 的
+portal 每建一个屏幕共享会话就挂一个通知抑制（理由写的是 "Screen sharing in
+progress"），开关是 `~/.config/plasmanotifyrc` 的 `[DoNotDisturb]
+WhenScreenSharing`，默认开着。勾上这一项等于把它写成 `false`，共享屏幕时通知照常弹；
+不勾就是交回 Plasma 的默认值。
+
+代价要提前知道：开会共享整个屏幕时，系统通知（别人的消息、前台弹窗）会直接盖在
+画面上，也会进到屏幕截图里 —— 你投屏给谁，谁就看得见。不想被看到就别勾。
+
+改完托盘只杀 portal 助手（`pkill -f 'screen-kacha-portal --out'`），让 loop 十几秒
+后重建一个会话重读配置：这条设置只在 portal 新建会话时读一次，已经连着的会话不会
+跟着变。所以改完这几秒里截图会断一下，之后恢复。
+
 
 安装：`./install-icons.sh`。三个必踩的坑：文件名必须是 `<图标名>.png`
 （不能带 `-22` 这种尺寸后缀，否则主题按名找不到）、PNG 必须是 8 位深

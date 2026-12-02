@@ -314,6 +314,78 @@ fn reauthorize_portal() -> Bool {
 }
 
 ///|
+/// `plasmanotifyrc` 里那条开关的定位参数。读和写共用一份，免得两边写歪一处。
+///
+/// `[DoNotDisturb] WhenScreenSharing` 是 Plasma 自己的设置：共享屏幕时自动进
+/// 勿扰模式。它不是这个项目开的 —— portal 每建一个 ScreenCast 会话就会挂一个
+/// 通知抑制（理由写的是「Screen sharing in progress」），Plasma 那边读的正是这一项。
+const PLASMA_DND_KEY : String = "--file plasmanotifyrc --group DoNotDisturb --key WhenScreenSharing"
+
+///|
+/// 解析 `kreadconfig6` 的输出：认 `true` / `false`，大小写和首尾空白都不计较。
+///
+/// 其余一律 `None`：空串（命令不存在、key 缺失、kreadconfig6 没装）、命令报错时
+/// 混进来的东西、被手改成 `yes` 之类的怪值。判 `None` 的调用方按 Plasma 的默认值
+/// 处理，不去猜「大概是想开吧」。
+fn parse_plasma_flag(raw : String) -> Bool? {
+  let s = raw.trim().to_owned().to_lower()
+  if s == "true" {
+    Some(true)
+  } else if s == "false" {
+    Some(false)
+  } else {
+    None
+  }
+}
+
+///|
+/// 解析结果 + 读不到时的策略：按 Plasma 的默认值 `true` 处理。
+///
+/// 意思是菜单里不勾：不勾代表「没动过 Plasma 的设置」，不是「已经确认勿扰关掉了」。
+/// 非 KDE 机器上读不到，也不该显示成「我已经帮你关掉了」。
+fn dnd_value_or_default(raw : String) -> Bool {
+  match parse_plasma_flag(raw) {
+    Some(v) => v
+    None => true
+  }
+}
+
+///|
+/// 共享屏幕时 Plasma 会不会自动进勿扰。托盘启动时读一次。
+fn dnd_on_screen_share() -> Bool {
+  dnd_value_or_default(
+    capture("kreadconfig6 \{PLASMA_DND_KEY} --default true", 64),
+  )
+}
+
+///|
+/// 把「共享屏幕时是否自动进勿扰」写进 `plasmanotifyrc`。成功返回 true。
+///
+/// 参数是 Plasma 那一边的值（true = 共享屏幕时进勿扰），菜单里勾的是它的反面。
+fn write_dnd_on_screen_share(plasma_value : Bool) -> Bool {
+  let v = if plasma_value { "true" } else { "false" }
+  run_status("kwriteconfig6 \{PLASMA_DND_KEY} \{v}") == 0
+}
+
+///|
+/// 改完配置后让 portal 重建 ScreenCast 会话。
+///
+/// 这一项只在 portal **新建会话**时读一次，已经连着的会话照旧用旧设置 ——
+/// 所以写完文件什么都不做的话，桌面上一点变化都没有，用户只会觉得开关没生效。
+///
+/// 只杀助手（`screen-kacha-portal --out`），不杀 loop、不动那个 autostart 的
+/// systemd unit：
+/// - loop 就是「助手没了就重连」的那一层。杀了它，得等会话或 systemd 把它拉回来，
+///   中间反而空一段没人管的窗口；
+/// - 那个 unit 的名字里带着 systemd 的转义（路径里的 `-` 被编码成 `\x2d`），按名字去
+///   stop/start 容易碰错东西，而且被 stop 之后不一定自己回来。
+///
+/// 助手由 loop 在十几秒内重新拉起，新会话就会重读配置。代价是这十几秒里截图会断。
+fn restart_portal_session() -> Unit {
+  sh("pkill -f '[s]creen-kacha-portal --out' 2>/dev/null")
+}
+
+///|
 /// 菜单点「退出」时要做的全部事情：本地收摊，然后让 systemd 把两个 unit 停掉。
 ///
 /// 为什么不能只 `exit_now(0)`：两个 unit 都是 `Restart=always`
@@ -505,6 +577,43 @@ fn main raise {
     },
   )
   let _ = cb_cursor
+  // 共享屏幕时 Plasma 会自动进勿扰模式。这不是本项目开的：portal 每建一个
+  // ScreenCast 会话就挂一个通知抑制，Plasma 读的是 plasmanotifyrc 里
+  // `[DoNotDisturb] WhenScreenSharing`，默认 true。
+  //
+  // 勾选 = 不要这个行为（把那一项写成 false），不勾 = 交回 Plasma 的默认值。
+  // 反着表达（勾上 = 保留默认）会让「勾」同时表示两件相反的事，所以按
+  // 「勾 = 阻止勿扰」组织，也就是勾 = 配置里的 false。
+  let dnd_item = t.checkbox(
+    "dnd_screen_share",
+    "共享屏幕时不进勿扰模式",
+    !dnd_on_screen_share(),
+    fn(item) {
+      // 勾上就是不要勿扰，所以写进去的 Plasma 值是勾选状态的反面
+      if !write_dnd_on_screen_share(!item.checked()) {
+        item.set_checked(!item.checked())
+        alert(
+          "改不了勿扰设置", "写 plasmanotifyrc 失败了：可能是这台机器上没有 kwriteconfig6（比如不是 KDE 桌面），或者 ~/.config/plasmanotifyrc 写不进去。\n\n托盘这边具体报了什么，可以用 journalctl --user -u screen-kacha-tray 看。",
+          "dnd",
+        )
+        return
+      }
+      // 写成功了才重建会话：这一步会让截图断十几秒，失败时不该白断
+      restart_portal_session()
+    },
+  )
+  // 没有 kconfig 工具（非 KDE 桌面）时置灰。菜单项留在原地，用户知道有这回事；
+  // 判据是 PATH 里有没有 kwriteconfig6 —— 写这一项全靠它，没有它就没什么可点的。
+  // 置灰而不是点了报错：这类机器上用户本来就不该被一个对话框拦住。
+  //
+  // 置灰只挡住「点」这一层，菜单分发本身不看 enabled。真有事件漏进来也不怕：
+  // 写会失败，上面那条回滚 + alert 兜着。
+  if !has("kwriteconfig6") {
+    dnd_item.set_enabled(false)
+    dnd_item.set_title(
+      "共享屏幕时不进勿扰模式（这台机器上没有 kwriteconfig6）",
+    )
+  }
   t.separator()
   // 授权框选错了屏幕的唯一出路：portal 记着上次的选择，只有清掉记录才会重新问
   t.on("reauth", "重新授权屏幕共享…", fn(_) {
