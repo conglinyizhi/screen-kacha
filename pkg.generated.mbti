@@ -26,6 +26,8 @@ pub fn acquire_instance_lock(String) -> Bool
 
 pub async fn acquire_portal_node(String, force? : Bool) -> Int32?
 
+pub fn backoff_wait_ms(Int32, Int32) -> Int32
+
 pub fn build_mcp(Store, Int32, Access) -> McpEndpoint raise
 
 pub fn build_router(Store, Int32, Access) -> Router
@@ -102,6 +104,8 @@ pub fn portal_step(Bool) -> PortalStep
 
 pub fn pressure_is_high(Int32?, Int32?, Int32?, Int32) -> Bool
 
+pub fn process_tail(String) -> String
+
 pub async fn read_cursor_pos(String) -> (Int32, Int32)?
 
 pub fn reject_slots(Int32) -> Int32
@@ -113,6 +117,8 @@ pub fn runtime_dir_from(String?, Int32) -> String
 pub async fn serve_with_access(Router, McpEndpoint, @http.Server, Access, Int32) -> Unit
 
 pub fn single_segment(String) -> String?
+
+pub fn spectacle_fail_msg(Int32, String) -> String
 
 pub fn stale_ms_of(Int64, Int64) -> Int64
 
@@ -304,6 +310,7 @@ pub async fn Store::ensure(Self, Int64) -> Unit
 pub async fn Store::ensure_request(Self, Int64) -> Unit
 pub fn Store::err(Self) -> String
 pub fn Store::fails(Self) -> Int32
+pub fn Store::fails_consecutive(Self) -> Int32
 pub fn Store::idle_ms(Self) -> Int64
 pub async fn Store::init_assets(Self) -> Unit
 pub fn Store::is_stalled(Self) -> Bool

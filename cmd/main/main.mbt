@@ -91,7 +91,6 @@ async fn pump_loop(
   interval_ms : Int32,
   idle_interval_ms : Int32,
 ) -> Unit {
-  let mut last_fails = store.fails()
   // 推模式的两个时钟绑在一起，由拉变推的那一轮自动重开（见 PumpClocks）。
   //
   // 基准原来取在泵启动这一刻：那时候来源还是拉模式，`stream_seq()` 恒返回 0，
@@ -140,9 +139,19 @@ async fn pump_loop(
       continue
     }
     store.ensure(0L)
-    if store.fails() > last_fails {
-      last_fails = store.fails()
-      @async.sleep(1000)
+    let consec = store.fails_consecutive()
+    if consec > 0 {
+      // 连续失败：按 500ms → 1s → 2s → 4s → 8s → 16s → 30s 退避。
+      //
+      // 原来是失败也照样 500ms 一轮。事故现场就是这里：没有 DISPLAY 的终端里
+      // 手动跑服务，spectacle 每次都被 Qt abort，泵以大约 1.4 秒一个的速度
+      // 连起了 17 分钟 —— 727 个核心转储、4.1GB、KDE 刷满一屏崩溃报告。
+      // 抓不到帧的时候没理由比「抓到了之后」更勤快。
+      //
+      // 只改「下一次什么时候再试」：`--pump` 仍是基准值，`/health` 的
+      // `cap_ms` 含义不变（那是上一次采集花了多久，测量值不是策略）。
+      // `consec` 在 `record_ok` 里清零，所以成功一次立刻回到基准间隔。
+      @async.sleep(@store.backoff_wait_ms(interval_ms, consec))
     } else if store.idle_ms() > 10000L {
       // 十秒内没人取图就别一直烧 CPU，放慢到 idle 间隔
       @async.sleep(idle_interval_ms)

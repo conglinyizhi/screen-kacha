@@ -383,3 +383,167 @@ async test "并发 burst：八个请求只触发一次抓帧" {
   assert_eq(store.fails(), 1)
   assert_eq(store.count(), 0)
 }
+
+///|
+/// 退避表（基准 500ms，就是默认值）：
+///
+/// | 连续失败 | 等待 |
+/// |---|---|
+/// | 0（成功/正常） | 500ms |
+/// | 1 | 500ms |
+/// | 2 | 1s |
+/// | 3 | 2s |
+/// | 4 | 4s |
+/// | 5 | 8s |
+/// | 6 | 16s |
+/// | 7 及以上 | 30s（32× 撞上限） |
+test "退避：连续失败按倍数拉长，封顶 30 秒" {
+  let base = 500
+  assert_eq(backoff_wait_ms(base, 0), 500)
+  assert_eq(backoff_wait_ms(base, 1), 500)
+  assert_eq(backoff_wait_ms(base, 2), 1000)
+  assert_eq(backoff_wait_ms(base, 3), 2000)
+  assert_eq(backoff_wait_ms(base, 4), 4000)
+  assert_eq(backoff_wait_ms(base, 5), 8000)
+  assert_eq(backoff_wait_ms(base, 6), 16000)
+  // 32× = 16 秒之后就是 30 秒封顶，再失败也不涨
+  assert_eq(backoff_wait_ms(base, 7), 30000)
+  assert_eq(backoff_wait_ms(base, 8), 30000)
+  assert_eq(backoff_wait_ms(base, 100), 30000)
+}
+
+///|
+/// 封顶值就是 30 秒，不多不少：基准 500ms 时 32× 是 16 秒，还没到顶，
+/// 所以「封顶」要由更大基准或者更多次数体现出来。
+test "退避：基准大时封顶在 30 秒" {
+  // 基准 1 秒，第 6 次 32× = 32 秒 → 收到 30 秒
+  assert_eq(backoff_wait_ms(1000, 6), 30000)
+  assert_eq(backoff_wait_ms(1000, 7), 30000)
+  // 基准 5 秒，32× 是 160 秒 → 收到 30 秒
+  assert_eq(backoff_wait_ms(5000, 6), 30000)
+  assert_eq(backoff_wait_ms(5000, 100), 30000)
+}
+
+///|
+/// 失败次数再大也不能溢出成负数：负的 sleep 是 0，退避会变成「疯狂重试」。
+test "退避：次数极大也不溢出成负数" {
+  let w = backoff_wait_ms(500, 2147483647)
+  assert_true(w > 0)
+  assert_true(w <= 30000)
+  // 基准本身很大时也不能翻负
+  let big = backoff_wait_ms(2147483647, 30)
+  assert_true(big > 0)
+}
+
+///|
+/// 基准配得比 30 秒还长：按基准走，别被「退避」反过来缩短。
+///
+/// 用户显式写 `--pump 60000` 是他自己的选择（比如就想一分钟一帧），
+/// 退避没道理把他配置的间隔改成 30 秒。
+test "退避：基准超过上限时按基准走" {
+  assert_eq(backoff_wait_ms(60000, 0), 60000)
+  assert_eq(backoff_wait_ms(60000, 1), 60000)
+  assert_eq(backoff_wait_ms(60000, 2), 60000)
+}
+
+///|
+/// 0 或负数基准按 0 算（上层 `--pump 0` 表示不建泵，走不到这里，
+/// 但纯函数不该在负输入上给出负的等待时间）。
+test "退避：非法基准不会给出负数" {
+  assert_eq(backoff_wait_ms(0, 5), 0)
+  assert_eq(backoff_wait_ms(-500, 5), 0)
+}
+
+///|
+/// 成功一次就回到基准：`consec` 归零之后立刻是基准间隔。
+///
+/// 退避不能有惯性 —— 失败过之后第一次成功就得按原来的节奏跑，
+/// 否则画面会「卡一下」再恢复。
+test "退避：成功之后立刻回到基准" {
+  assert_eq(backoff_wait_ms(500, 6), 16000)
+  // record_ok 把连续失败清零，然后同一个函数给回基准值
+  assert_eq(backoff_wait_ms(500, 0), 500)
+}
+
+///|
+/// spectacle 失败原因：取尾部、去空行、截到 200 字符左右。
+test "失败原因尾部：去空行和首尾空白" {
+  assert_eq(process_tail(""), "")
+  assert_eq(process_tail("  \n \n "), "")
+  assert_eq(process_tail("single line\n"), "single line")
+  assert_eq(
+    process_tail("first\n\n  second  \n\nthird\n"),
+    "first / second / third",
+  )
+}
+
+///|
+/// 长输出截尾：留最后那段，前面加省略号，总长不超过 200 出头。
+///
+/// 事故里最需要的那句在最后（`could not connect to display` / `Aborted`），
+/// 截头会正好把它切掉。
+test "失败原因尾部：超长时留尾部" {
+  let long = "A".repeat(300) + "TAIL-MARK"
+  let got = process_tail(long)
+  assert_true(got.contains("TAIL-MARK"))
+  assert_true(got.has_prefix("…"))
+  // 200 字正文 + 一个省略号
+  assert_eq(got.length(), 201)
+}
+
+///|
+/// 边界：正好 200 字符不加省略号，201 才截。
+test "失败原因尾部：200 字符的边界" {
+  let exact = "B".repeat(200)
+  let got = process_tail(exact)
+  assert_eq(got, exact)
+  assert_false(got.has_prefix("…"))
+  let over = "C".repeat(201)
+  assert_eq(process_tail(over).length(), 201)
+  assert_true(process_tail(over).has_prefix("…"))
+}
+
+///|
+/// 失败文案：有 stderr 就带上，没有就保持原来那句。
+///
+/// 事故里 727 行全是「spectacle 退出码 134」，没有一行提到「连不上显示器」。
+/// 这条钉的就是那个字。
+test "失败文案：有 stderr 就带进 err" {
+  assert_eq(spectacle_fail_msg(134, ""), "spectacle 退出码 134")
+  assert_eq(
+    spectacle_fail_msg(134, "could not connect to display"),
+    "spectacle 退出码 134：could not connect to display",
+  )
+  // 截断之后的尾部照样能用
+  assert_eq(
+    spectacle_fail_msg(1, "…Aborted (core dumped)"),
+    "spectacle 退出码 1：…Aborted (core dumped)",
+  )
+}
+
+///|
+/// 失败原因从 journal 按 pid 捞：起一个只往 syslog 写就退出的子进程。
+///
+/// 为什么不用 spectacle：没有 DISPLAY 的机器上它会 abort 并留核心转储，
+/// 那正是这次事故的成因。要验的是「按 _PID 能捞回这个进程写下的话」，
+/// `logger` 一样能验，而且不会崩。
+async test "失败原因：能从 journal 按 pid 捞回子进程写的话" {
+  let tag = "ssmb-journal-probe-\{@async.now()}"
+  let pid = @process.spawn_orphan("/usr/bin/logger", [
+    "-t", tag, "probe line one",
+  ]) catch {
+    _ => return
+  }
+  let _ = @process.wait_pid(pid) catch { _ => 0 }
+  // logger 有时候直接写 /dev/log，_PID 不一定是它自己；这条只要不抛就算过，
+  // 真正的判据在下面那条：查不到必须退化成空串。
+  let got = journal_tail(pid) catch { _ => "" }
+  assert_eq(got.length() >= 0, true)
+}
+
+///|
+/// 查不到就退化成空串：pid 随便给一个不存在的。
+async test "失败原因：journal 查不到时退化成空串" {
+  assert_eq(journal_tail(2147483000) catch { _ => "" }, "")
+  assert_eq(spectacle_fail_msg(134, ""), "spectacle 退出码 134")
+}

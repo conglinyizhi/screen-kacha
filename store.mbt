@@ -322,8 +322,23 @@ async fn Store::capture_spectacle(self : Store, t0 : Int64) -> Unit {
   // 写临时文件再换名：spectacle 是先建文件再往里写，而请求侧在采集锁外
   // 读 `self.shot`，直写最终路径就会让它们读到半个 JPEG（见 `publish_shot`）。
   let tmp = self.shot_tmp()
-  let code = @process.run("/usr/bin/timeout", [
-    "-k", "1", "3", "/usr/bin/spectacle", "-f", "-b", "-n", "-p", "-o", tmp,
+  // 自己起 spectacle 并自己计时，不用 `/usr/bin/timeout`。
+  //
+  // 两个原因，都是实测撞出来的：
+  //
+  // 一、`timeout` 会吞掉子进程的 stderr，自己只留一句
+  //    `timeout: the monitored command dumped core`。而 spectacle 崩的时候
+  //    真正的原因（`could not connect to display`、`Could not load the Qt
+  //    platform plugin "xcb"`）根本不在 stderr 里 —— 实测 stdout 和 stderr
+  //    都是 0 字节，Qt 把这些写到 syslog/journal 去了。
+  // 二、要按 `_PID` 从 journal 里捞回来，就得知道 spectacle 自己的 pid。
+  //    套一层 timeout 之后我们手里只有 timeout 的 pid，捞不到。
+  //
+  // 超时仍然要管：没有它会一直握着采集锁。用 `with_timeout_opt` 包住
+  // `wait_pid`，超时就 kill —— 和原来 `-k 1 3` 的「3 秒后 TERM，再 1 秒 KILL」
+  // 语义对齐。
+  let spid = @process.spawn_orphan("/usr/bin/spectacle", [
+    "-f", "-b", "-n", "-p", "-o", tmp,
   ]) catch {
     err => {
       remove_quietly(tmp)
@@ -331,16 +346,26 @@ async fn Store::capture_spectacle(self : Store, t0 : Int64) -> Unit {
       return
     }
   }
-  if code == 124 {
-    remove_quietly(tmp)
-    self.record_fail(
-      "spectacle 超过 8 秒未完成（多半被别的抓帧进程占着），已中止",
-    )
-    return
+  let code = match
+    @async.with_timeout_opt(SPECTACLE_TIMEOUT_MS, () => @process.wait_pid(spid)) {
+    Some(c) => c
+    None => {
+      // 超时：先 TERM 再 KILL，然后按超时处理
+      let _ = @pipewire.pipewire_kill(spid)
+      @async.sleep(1000)
+      let _ = @pipewire.pipewire_kill(spid)
+      remove_quietly(tmp)
+      self.record_fail(
+        "spectacle 超过 \{SPECTACLE_TIMEOUT_MS / 1000} 秒未完成（多半被别的抓帧进程占着），已中止",
+      )
+      return
+    }
   }
   if code != 0 {
     remove_quietly(tmp)
-    self.record_fail("spectacle 退出码 \{code}")
+    // 原因从 journal 按 pid 捞：Qt 把「为什么起不来」写在那里，不在 stderr。
+    // 只记「退出码 134」的话，事故里 727 行一模一样，谁也没看出问题在哪。
+    self.record_fail(spectacle_fail_msg(code, journal_tail(spid)))
     return
   }
   if !self.publish_shot(tmp) {
@@ -518,6 +543,69 @@ pub fn Store::note_missing_doc(self : Store, name : String) -> Bool {
 }
 
 ///|
+/// 抓帧连续失败之后，下一次重试最多等这么久。
+///
+/// 起因是一次真实事故：有人在没有 DISPLAY 的终端里手动跑服务，spectacle 每
+/// 次都因为 `could not connect to display` 被 Qt abort。泵 500ms 一轮、失败
+/// 不减速，于是以大约 1.4 秒一个的速度连起了 17 分钟 —— 727 个核心转储，
+/// 4.1GB 磁盘，KDE 给每一个都弹一次崩溃报告，用户屏幕整个被刷满。
+///
+/// 抓不到帧的时候没有理由比「抓到帧之后泵慢下来」更勤快。
+const BACKOFF_CAP_MS : Int32 = 30000
+
+///|
+/// 连续失败第 n 次之后，下一次抓帧该等多久。
+///
+/// 只回答「下一次什么时候再试」：`--pump` 仍是基准间隔（用户配的就是它），
+/// 退避只是在这个基准上叠加的等待，不改变泵本身的意思，也不动 `cap_ms`
+/// （那是「上一次采集花了多久」，是测量值，不是策略）。
+///
+/// 表（基准 500ms，默认值；第 1 次失败按基准等）：
+///
+/// | 连续失败 | 倍数 | 等待 |
+/// |---|---|---|
+/// | 0（正常） | 1× | 500ms |
+/// | 1 | 1× | 500ms |
+/// | 2 | 2× | 1s |
+/// | 3 | 4× | 2s |
+/// | 4 | 8× | 4s |
+/// | 5 | 16× | 8s |
+/// | 6 | 32× | 16s |
+/// | 7 及以上 | 封顶 | 30s |
+///
+/// 绝对上限是 `BACKOFF_CAP_MS`（30 秒）：基准配成 1 秒的机器上 32× 是 32
+/// 秒，再往上就是「退避变停摆」了。基准本身超过 30 秒时按基准走 —— 用户
+/// 显式配的间隔不该被「退避」反过来缩短。
+///
+/// 乘法这里有溢出风险：`--pump` 收的是 Int32，配个二十亿的话 2^n 几步就翻负，
+/// 负的等待时间在 `sleep` 里是 0，退避等于失效。所以先扩成 Int64 再乘，最后
+/// 用上限收口。
+pub fn backoff_wait_ms(base_ms : Int32, consec : Int32) -> Int32 {
+  let base = base_ms.max(0).to_int64()
+  // 0 次（正常）和第 1 次失败都按基准等：第一次失败不给额外惩罚，
+  // 偶发抖动不该让画面变卡
+  if consec <= 1 {
+    return base.to_int()
+  }
+  let cap = BACKOFF_CAP_MS.to_int64().max(base)
+  // 移位次数封顶：再多也没有意义（早被 cap 收口了），而且避免移位量越界
+  let shift = (consec - 1).min(8)
+  let scaled = base << shift
+  scaled.min(cap).to_int()
+}
+
+///|
+/// 当前连续失败次数。就是 `/health` 里那个 `fails_consecutive`。
+///
+/// 它统计的是「所有来源连续失败了几次」：spectacle 失败、PipeWire 流转码
+/// 失败、假帧读不到都算进来，成功一次清零（`record_ok` 里）。泵只需要
+/// 「现在是不是一直在坏」这一个粗粒度信号，正好就是它，所以没为退避另造
+/// 一套状态 —— 多一套状态就多一处会和真实情况对不上的地方。
+pub fn Store::fails_consecutive(self : Store) -> Int32 {
+  self.consec_fails
+}
+
+///|
 pub fn Store::consec_fails(self : Store) -> Int32 {
   self.consec_fails
 }
@@ -658,6 +746,96 @@ pub fn clean_stale_frames(
     @util.cstr(prefix),
     @util.cstr(suffix),
   )
+}
+
+///|
+/// spectacle 失败那一行的文案。
+///
+/// 抽出来是为了能单测：这条文案是这次事故里唯一缺的东西 —— 727 行
+/// 「spectacle 退出码 134」里没有一个字提到「连不上显示器」。
+pub fn spectacle_fail_msg(code : Int32, why : String) -> String {
+  if why == "" {
+    "spectacle 退出码 \{code}"
+  } else {
+    "spectacle 退出码 \{code}：\{why}"
+  }
+}
+
+///|
+/// 读一个文件的尾部当失败原因。
+///
+/// 读不到就当没有原因：这条信息是「顺便带一句」，不值得让采集分支报错。
+
+///|
+/// 从 journal 里按 pid 捞这个进程写下的最后几行。
+///
+/// 为什么不是 stderr：spectacle 崩的时候 stdout 和 stderr 都是 0 字节
+/// （实测），Qt 把「could not connect to display」这类话交给 syslog，
+/// 再由 journald 收走。只有按 `_PID` 查才拿得到，而按 pid 查要求这个 pid
+/// 就是我们自己起的 spectacle（套一层 timeout 就拿不到了）。
+///
+/// 查不到就返回空串 —— 这条路径本身不该因为「日志系统不可用」而失败。
+async fn journal_tail(pid : Int32) -> String {
+  let out = @process.collect_stdout("/usr/bin/journalctl", [
+    "--user",
+    "--no-pager",
+    "-o",
+    "cat",
+    "-n",
+    "20",
+    "_PID=\{pid}",
+  ]) catch {
+    _ => return ""
+  }
+  let (_, bytes) = out
+  let text = bytes.text() catch { _ => return "" }
+  process_tail(text)
+}
+
+///|
+/// 失败原因能占多少字符。
+///
+/// `/health` 的 `err` 和 journal 那一行共用这段文本。太长会把 journal 冲掉
+/// （泵每轮都可能写一条），太短又看不出原因 —— 200 字够装下 Qt 那几行
+/// `could not connect to display` 加一句 abort，也够装下拼错的参数。
+
+///|
+/// spectacle 一次最多等这么久（毫秒）。
+///
+/// 原来是 `timeout -k 1 3`：3 秒后发 TERM，再不退就 1 秒后 KILL。现在自己
+/// 管超时，语义对齐成「等这么久还没退就 TERM，1 秒后 KILL」。等待期间采集
+/// 锁是被握着的，所以这个值同时也是「一次抓帧最坏占用多久」。
+const SPECTACLE_TIMEOUT_MS : Int32 = 3000
+
+///|
+const ERR_TAIL_MAX : Int32 = 200
+
+///|
+/// 从子进程的输出里取一段能放进 `/health` 的原因：去空行、去首尾空白、截尾。
+///
+/// 为什么取**尾部**：进程挂掉的最后一行通常才是真正的死因（Qt 是
+/// `Aborted (core dumped)`，前面几行是 xcb 接线失败），头几行经常是噪音。
+///
+/// 吃 String 而不是 `&@io.Data`：根包没 import `moonbitlang/async/io`，
+/// 为了一句错误文案去加一条依赖不划算。解码（`Data::text()`）留在调用处，
+/// 这里只做纯字符串处理 —— 也正好让它能直接单测：截断最容易在边界上出错
+/// （空输出、只有空白、多字节字符被从中间切开），在真进程上试这些太贵。
+pub fn process_tail(text : String) -> String {
+  // 先按行去掉空行（Qt 和 timeout 都爱插空行），再把剩下的接起来
+  let lines = []
+  for line in text.split("\n") {
+    let t = line.trim()
+    if t != "" {
+      lines.push(t)
+    }
+  }
+  let joined = lines.join(" / ")
+  if joined.length() <= ERR_TAIL_MAX {
+    return joined
+  }
+  // 截尾而不是截头：留最后那段，前面加省略号表明被切过
+  let tail = joined[joined.length() - ERR_TAIL_MAX:]
+  "…\{tail}"
 }
 
 ///|
