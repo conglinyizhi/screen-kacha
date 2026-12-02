@@ -1,9 +1,27 @@
 /* PipeWire 抓帧 shim：常驻一条流，把最新一帧留给 MoonBit 侧按需取走。
  *
  * 设计要点：
- * - 自己起线程跑 pw_main_loop，MoonBit 的事件循环不受影响
+ * - 用 pw_thread_loop 托管 loop 和它的线程，MoonBit 的事件循环不受影响
  * - 生产端只更新「最新帧指针」，不做 memcpy；消费端取帧时才拷贝
  * - 同一时刻只持有一个 pw_buffer，下一帧到来时把旧的还回去，避免堆栈
+ *
+ * 为什么必须走 pw_thread_loop，不能自己 pthread + pw_main_loop：
+ *
+ * PipeWire 的对象（pw_context / pw_core / pw_stream）都绑在一条 pw_loop 上，
+ * 只有这条 loop 的线程 —— 或者持有它那把锁的线程 —— 才有权碰它们。原来是
+ * 手搓一条线程跑 pw_main_loop，start/stop 却在 MoonBit 线程上直接调
+ * pw_stream_connect / queue_buffer / disconnect / destroy：
+ *
+ *   - 每次重连 journal 里固定三条 "called from wrong context ... Operation
+ *     not permitted"，对应的正是 stop() 里那几次调用：命令没执行；
+ *   - 更糟的是「命令没生效，对象照样被释放」：流没有真正断开，loop 线程
+ *     还在回调里用那块 spa buffer，主线程已经把 stream 销毁了 —— 生产上
+ *     两次崩溃（SIGSEGV 在 save_raw_consistent 读野指针、SIGABRT 在
+ *     pw_stream_connect → pw_core_export → calloc 撞坏堆）都是这个次序问题。
+ *
+ * pw_thread_loop 把「loop 线程 + 一把锁」打包成标准用法：锁住，loop 线程就
+ * 停在原地，此时调 pw_* 等同于在 loop 线程里调；不锁就绝对不碰。下面所有
+ * pw_* 调用只出现在两个地方 —— 回调和 pw_thread_loop_lock/unlock 区间内。
  *
  * 对 MoonBit 暴露的入口：start / stop / latest / 宽高 / 序号 / 流状态与目标 node。
  */
@@ -14,6 +32,7 @@
 #include <unistd.h>
 
 #include <pipewire/pipewire.h>
+#include <pipewire/thread-loop.h>
 #include <spa/param/video/format-utils.h>
 
 #include <pthread.h>
@@ -25,12 +44,23 @@
 #include <time.h>
 
 struct pwshim {
-    struct pw_main_loop *loop;
+    /* loop 线程和它跑的那条 loop。所有 pw_* 对象都挂在这条 loop 上，
+     * 动它们必须持有这把锁（见文件头的「为什么必须走 thread_loop」）。 */
+    struct pw_thread_loop *loop;
+    struct pw_context *context;
     struct pw_stream *stream;
-    pthread_t thread;
-    int running;
+    struct spa_hook stream_listener;
+
     int started;
 
+    /* 下面这把是给 MoonBit 线程和 loop 线程交接「最新帧」用的，跟
+     * pw_thread_loop 那把锁是两回事：它只保护纯数据（指针、宽高、序号、
+     * 时间戳），从来不会把 pw_* 调用包在里面。一旦有人拿着它去调 pw_*，
+     * 就会和持有 loop 锁的线程形成 ABBA 死锁。
+     *
+     * 它是静态量的零初始化，等于 PTHREAD_MUTEX_INITIALIZER：整个进程
+     * 生命周期只用这一把，不 init 也不 destroy —— 重建一把正在被用的锁
+     * 是未定义行为，原来 start() 里的 memset 正好踩了这个。 */
     pthread_mutex_t lock;
     struct pw_buffer *held;   /* 当前持有的最新帧缓冲 */
     int width;
@@ -58,6 +88,10 @@ static int64_t now_ms(void) {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
+
+/* 这几个回调都由 pw_thread_loop 的线程回调，本来就跑在 loop 上下文里，
+ * 里面的 pw_stream_* 不需要额外加锁；只有要交给 MoonBit 侧的数据才过
+ * g.lock。 */
 
 static void on_process(void *userdata) {
     struct pwshim *s = userdata;
@@ -143,10 +177,28 @@ static FILE *open_private(const char *path) {
     return f;
 }
 
-static void *thread_main(void *arg) {
-    struct pwshim *s = arg;
-    pw_main_loop_run(s->loop);
-    return NULL;
+/* 把挂在 loop 上的对象拆干净。调用方必须——而且只能在——持有
+ * pw_thread_loop 的锁时调用：queue_buffer / disconnect / destroy 全要求
+ * loop 上下文，裸调就是这次两三行 wrong context 的来源。
+ *
+ * held 是调用方从自家锁里摘下来的「还没还回去的那个 buffer」：归还它
+ * 同样得在 loop 上下文里做，所以一并收在这里。 */
+static void destroy_objects_locked(struct pw_buffer *held) {
+    if (held != NULL && g.stream != NULL) {
+        pw_stream_queue_buffer(g.stream, held);
+    }
+    if (g.stream != NULL) {
+        pw_stream_disconnect(g.stream);
+        pw_stream_destroy(g.stream);
+        g.stream = NULL;
+    }
+    if (g.context != NULL) {
+        /* context 是我们自己 pw_context_new 出来的，每轮重连一个，
+         * 必须在这里销毁。原来用 pw_stream_new_simple，它内部又建了
+         * 一套 context + core，我们拿不到句柄，于是每轮重连漏一个。 */
+        pw_context_destroy(g.context);
+        g.context = NULL;
+    }
 }
 
 /* 停止的顺序在下面，启动要先停旧的，所以提前声明。 */
@@ -163,24 +215,31 @@ int32_t moonbit_pw_shim_start(int32_t node_id, const char *app_name) {
     if (g.started) {
         moonbit_pw_shim_stop();
     }
-    memset(&g, 0, sizeof(g));
-    pthread_mutex_init(&g.lock, NULL);
-    /* memset 把 state 清成 0，正好是 PW_STREAM_STATE_UNCONNECTED：
-     * 还没连上的流确实就是这个状态。
-     * target_node 在起线程之前写，之后只有读，不需要额外同步。 */
+    /* 逐字段重置，不再 memset 整个结构。
+     *
+     * memset 会把 g.lock 和 g.held 一起清零：抹掉一把正在用的互斥锁是
+     * 未定义行为，而丢掉 held 等于把 PipeWire 的一个 buffer 永久留在了
+     * 半路上（那边永远收不回去）。g.lock 不重建，理由写在结构体上。 */
+    g.loop = NULL;
+    g.context = NULL;
+    g.stream = NULL;
+    g.held = NULL;
+    g.started = 0;
+    g.width = 0;
+    g.height = 0;
+    g.stride = 0;
+    g.seq = 0;
+    g.ts_ms = 0;
+    /* 还没连上的流确实就是这个状态 */
+    g.state = PW_STREAM_STATE_UNCONNECTED;
+    /* target_node 在起线程之前写，之后只有读，不需要额外同步 */
     g.target_node = (int)node_id;
+    g.err[0] = '\0';
 
     pw_init(NULL, NULL);
-    g.loop = pw_main_loop_new(NULL);
+    g.loop = pw_thread_loop_new("screen-kacha-pw", NULL);
     if (g.loop == NULL) {
         return -1;
-    }
-    struct pw_context *ctx = pw_context_new(pw_main_loop_get_loop(g.loop), NULL, 0);
-    if (ctx == NULL) {
-        return -2;
-    }
-    if (pw_context_connect(ctx, NULL, 0) == NULL) {
-        return -3;
     }
 
     char node[16];
@@ -189,40 +248,83 @@ int32_t moonbit_pw_shim_start(int32_t node_id, const char *app_name) {
     const char *app = (app_name && *app_name) ? app_name : "moonpipewire";
     char stream_name[128];
     snprintf(stream_name, sizeof(stream_name), "%s-capture", app);
-    g.stream = pw_stream_new_simple(
-        pw_main_loop_get_loop(g.loop), stream_name,
+
+    /* 建 context、建流、连流，一律在 loop 锁里。
+     *
+     * 这三步都要 loop 上下文；而且必须在 pw_thread_loop_start 之前做完 ——
+     * 线程一起来就在跑 loop，那时再建对象就是和 loop 线程并发访问。 */
+    int32_t rc = 0;
+    struct pw_core *core = NULL;
+    pw_thread_loop_lock(g.loop);
+    g.context = pw_context_new(pw_thread_loop_get_loop(g.loop), NULL, 0);
+    if (g.context == NULL) {
+        rc = -2;
+        goto unlock;
+    }
+    core = pw_context_connect(g.context, NULL, 0);
+    if (core == NULL) {
+        rc = -3;
+        goto unlock;
+    }
+    /* 不用 pw_stream_new_simple：那个函数会自己再建一个 context + core，
+     * 句柄拿不到，销毁也就无从谈起（每轮重连漏一个 context 的老毛病）。 */
+    g.stream = pw_stream_new(
+        core, stream_name,
         pw_properties_new(PW_KEY_MEDIA_TYPE, "Video", PW_KEY_MEDIA_CATEGORY, "Capture",
                           PW_KEY_MEDIA_ROLE, "Screen", PW_KEY_TARGET_OBJECT, node,
-                          PW_KEY_APP_NAME, app, NULL),
-        &stream_events, &g);
+                          PW_KEY_APP_NAME, app, NULL));
     if (g.stream == NULL) {
-        return -4;
+        rc = -4;
+        goto unlock;
+    }
+    pw_stream_add_listener(g.stream, &g.stream_listener, &stream_events, &g);
+
+    {
+        uint8_t params_buf[1024];
+        struct spa_pod_builder b = SPA_POD_BUILDER_INIT(params_buf, sizeof(params_buf));
+        const struct spa_pod *params[1];
+        params[0] = spa_pod_builder_add_object(
+            &b, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
+            SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
+            SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+            SPA_FORMAT_VIDEO_format,
+            SPA_POD_CHOICE_ENUM_Id(3, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRx,
+                                   SPA_VIDEO_FORMAT_RGBx),
+            0);
+
+        if (pw_stream_connect(g.stream, PW_DIRECTION_INPUT, PW_ID_ANY,
+                              PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS, params,
+                              1) < 0) {
+            rc = -5;
+            goto unlock;
+        }
     }
 
-    uint8_t params_buf[1024];
-    struct spa_pod_builder b = SPA_POD_BUILDER_INIT(params_buf, sizeof(params_buf));
-    const struct spa_pod *params[1];
-    params[0] = spa_pod_builder_add_object(
-        &b, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
-        SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
-        SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
-        SPA_FORMAT_VIDEO_format,
-        SPA_POD_CHOICE_ENUM_Id(3, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRx,
-                               SPA_VIDEO_FORMAT_RGBx),
-        0);
-
-    if (pw_stream_connect(g.stream, PW_DIRECTION_INPUT, PW_ID_ANY,
-                          PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS, params,
-                          1) < 0) {
-        return -5;
+unlock:
+    if (rc != 0) {
+        /* 走到这儿还没连上，on_process 不可能跑过，held 一定是空的 */
+        destroy_objects_locked(NULL);
+    }
+    pw_thread_loop_unlock(g.loop);
+    if (rc != 0) {
+        pw_thread_loop_destroy(g.loop);
+        g.loop = NULL;
+        return rc;
     }
 
-    g.started = 1;
-    g.running = 1;
-    if (pthread_create(&g.thread, NULL, thread_main, &g) != 0) {
-        g.started = 0;
+    /* 线程放在最后启动。start 内部要拿同一把锁，锁着调会把自己等死。
+     *
+     * 从这里开始 loop 线程真的在跑，回调随时可能进来。 */
+    if (pw_thread_loop_start(g.loop) < 0) {
+        pw_thread_loop_lock(g.loop);
+        destroy_objects_locked(NULL);
+        pw_thread_loop_unlock(g.loop);
+        pw_thread_loop_stop(g.loop);
+        pw_thread_loop_destroy(g.loop);
+        g.loop = NULL;
         return -6;
     }
+    g.started = 1;
     return 0;
 }
 
@@ -390,40 +492,41 @@ int32_t moonbit_pw_kill(int32_t pid) {
     return (int32_t)kill((pid_t)pid, SIGTERM);
 }
 
-/* 停掉抓帧流：先断流，再退出 main loop 并回收线程。 */
+/* 停掉抓帧流：先断流并回收对象，再停线程、销毁 loop。 */
 MOONBIT_FFI_EXPORT
 int32_t moonbit_pw_shim_stop(void) {
-    if (!g.started) return 0;
+    /* 先把 held 从自家锁里摘下来并置空。这一段是纯数据操作（摘一个指针），
+     * 不涉及任何 pw 调用，所以不需要 loop 锁。
+     *
+     * 置空之后谁都不会再用这块内存：on_process 下次进来看到 held 为空，
+     * 只换新的那个；latest / save_raw 也读不到它了。 */
     pthread_mutex_lock(&g.lock);
     struct pw_buffer *held = g.held;
     g.held = NULL;
     pthread_mutex_unlock(&g.lock);
-    if (held != NULL) {
-        pw_stream_queue_buffer(g.stream, held);
+
+    if (g.loop == NULL) {
+        /* 从来没起来过，或者 start 失败时已经收干净了 */
+        g.started = 0;
+        return 0;
     }
-    /* 顺序：先让流断开，再把 loop 停掉并等线程退出，最后才销毁对象。
+
+    /* 拆除全程在 loop 锁里：归还 buffer、断流、销毁 stream 和 context。
      *
-     * 原来先 destroy stream 再 quit/join：这中间 PipeWire 的 loop 线程可能还在
-     * on_process / on_state_changed 回调里访问已经释放的 stream，是 use-after-free。
-     * 现在 disconnect 之后立刻 quit + join，回调不可能再进来，销毁才安全。 */
-    if (g.stream != NULL) {
-        pw_stream_disconnect(g.stream);
-    }
-    if (g.loop != NULL) {
-        pw_main_loop_quit(g.loop);
-    }
-    if (g.running) {
-        pthread_join(g.thread, NULL);
-        g.running = 0;
-    }
-    if (g.stream != NULL) {
-        pw_stream_destroy(g.stream);
-        g.stream = NULL;
-    }
-    if (g.loop != NULL) {
-        pw_main_loop_destroy(g.loop);
-        g.loop = NULL;
-    }
+     * 原来这几步都在 MoonBit 线程上裸调，PipeWire 一律拒绝执行（wrong
+     * context），而对象照样被释放了 —— loop 线程还在回调里访问已经没了的
+     * stream / buffer，这就是那两次崩溃的根。现在锁着做：loop 线程停在
+     * 原地，拆完才放它走，之后它只会看到 quit。 */
+    pw_thread_loop_lock(g.loop);
+    destroy_objects_locked(held);
+    pw_thread_loop_unlock(g.loop);
+
+    /* 先停线程，再销毁 loop 本体：反过来的话线程还在跑、对象已经释放。
+     * stop 内部要拿同一把锁，所以必须在 unlock 之后调 —— 锁是递归的，
+     * 持着锁调会把自己等死。 */
+    pw_thread_loop_stop(g.loop);
+    pw_thread_loop_destroy(g.loop);
+    g.loop = NULL;
     g.started = 0;
     return 0;
 }

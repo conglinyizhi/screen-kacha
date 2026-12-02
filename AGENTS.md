@@ -52,7 +52,7 @@ systemctl --user restart screen-kacha.service
                   access.mbt 访问控制，cursor.mbt 画鼠标指针，
                   pages.mbt 是各种文本页面和 `/` 的外壳，
                   mcp.mbt 是两个 MCP 工具，mcp_endpoint.mbt 是端点抽象层
-moonpipewire/     PipeWire 取帧的 C 绑定，pw_shim.c 里自己起线程跑 main loop
+moonpipewire/     PipeWire 取帧的 C 绑定，pw_shim.c 用 pw_thread_loop 跑 loop
 moonimage/        BGRA 到 JPEG/WebP，image_shim.c 里是面积平均缩放
 cmd/main/         服务本体
 cmd/tray/         StatusNotifierItem 托盘菜单
@@ -77,6 +77,21 @@ cmd/imgtest/      手动比对编码器输出的小工具
 `smoke.sh` 和 `smoke-instances.sh` 会自行创建并清理临时状态目录。多实例并发测试中，
 同一轮的实例应共用这个临时 `XDG_STATE_HOME`，由 `instances/<名称>` 验证实例状态隔离；
 不要把测试状态写入生产目录。
+
+**PipeWire 的对象有线程归属，碰它们必须持 `pw_thread_loop_lock`。**
+`pw_stream_connect` / `disconnect` / `destroy` / `queue_buffer` 这类调用内部会查
+当前线程是不是 loop 线程，不是就打印一行
+`*** pw_stream_disconnect called from wrong context, check thread and locking:
+Operation not permitted` 然后**什么都不做就返回**。看起来只是日志难看，实际是对象
+带着没做完的副作用被释放：loop 线程还在回调里访问已经没了的 stream 和 buffer。
+
+真机上踩过两次——`save_raw_consistent` 里读野指针 SIGSEGV、`pw_stream_connect`
+里 glibc 发现堆损坏 SIGABRT，两次都留下核心转储。判据很简单：journal 里出现
+`called from wrong context` 就是有跨线程调用，一条都不该有。
+
+`pw_thread_loop_lock` 不只是互斥锁：持锁期间 loop 线程停在原地，PipeWire 的
+`pw_loop_check` 也认持锁的调用方，所以「锁住」等于「在 loop 线程里」。`pw_shim.c`
+里允许裸调 `pw_*` 的位置只有两处：回调和锁内。
 
 **光标合成在 C 里，尺寸从 PNG 头里读。** 两套素材（无尾巴 / 带尾巴）尺寸不同，
 但代码里不写死宽高，换素材不用改常量。合成走 `moonimage` 的 `cursor_overlay`。
