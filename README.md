@@ -250,6 +250,16 @@ PSNR 在 33–37（原尺寸 49），视觉上基本看不出，文件反而略�
 
 托盘每 5 秒查一次 `/health`，按结果换图标名。
 
+菜单里的**停止服务并退出托盘**做两件事：先 `systemctl --user stop
+screen-kacha.service`，再用 `--no-block` 停掉托盘自己。两个 unit 都是
+`Restart=always`，但 systemd 主动 stop 的单元不会被自动拉起，所以停了就是停了，
+到下次登录才回来。想立刻拉回来：
+
+```bash
+systemctl --user start screen-kacha-tray
+```
+
+
 安装：`./install-icons.sh`。三个必踩的坑：文件名必须是 `<图标名>.png`
 （不能带 `-22` 这种尺寸后缀，否则主题按名找不到）、PNG 必须是 8 位深
 （16 位 KDE 加载不了，图标位置会留空）、用户 hicolor 目录要有 `index.theme`。

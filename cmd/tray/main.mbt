@@ -259,15 +259,6 @@ fn rewrite_flags(
 }
 
 ///|
-/// 托盘自己是不是开机启动的。决定「退出」这句话怎么说才不误解。
-fn tray_autostart() -> Bool {
-  let out = capture(
-    "systemctl --user is-enabled screen-kacha-tray.service 2>/dev/null", 64,
-  )
-  out.trim().to_owned() == "enabled"
-}
-
-///|
 /// 服务与托盘是否都开机启动。
 fn boot_enabled() -> Bool {
   let out = capture(
@@ -320,6 +311,47 @@ fn reauthorize_portal() -> Bool {
   }
   sh("setsid '\{bin}/screen-kacha-portal-loop' >/dev/null 2>&1 &")
   restart_service()
+}
+
+///|
+/// 菜单点「退出」时要做的全部事情：本地收摊，然后让 systemd 把两个 unit 停掉。
+///
+/// 为什么不能只 `exit_now(0)`：两个 unit 都是 `Restart=always`
+/// （`scripts/check-units.sh` 强制要求，不许去掉），进程退出对 systemd 来说
+/// 就是「该重启」——3 秒后原样拉回来，用户眼里就是点了没反应。journal 里那对
+/// 「托盘退出 → 3 秒后 Scheduled restart job」就是这么来的。所以先把 systemd
+/// 那两个 unit 停掉，退出才是真的退出，直到下次登录。
+///
+/// 顺序有讲究：
+/// 1. 光标跟踪先收。本地的东西本地收干净，别指望后面还会有人来收。
+/// 2. 先停服务，再停托盘。服务是另一个进程，同步等它真停下来；反过来的话
+///    托盘先没了，就没人再管这个服务了。
+/// 3. 停托盘自己这一条必须 `--no-block`。同步版本的 stop 是「等这个 unit
+///    停完再返回」，而这个 unit 就是我自己：systemctl 在等我们退出、我们在等
+///    systemctl 返回，两边互相等，直到 TimeoutStopSec（默认 90 秒）才解开。
+///    `--no-block` 把任务交给 systemd 就返回，SIGTERM 由 systemd 随后发过来。
+///
+/// 手搓运行（没装这两个 unit）时 stop 会返回非零：那是正常的，记一行就继续
+/// 退出。不弹窗、不拦人 —— 用户本来就没用 systemd 起它，没什么可停的。
+///
+/// 反例在下面 `watch_stop` 那段：SIGTERM 那条路绝不能碰这两个 unit。
+fn quit_and_stop_units() -> Unit {
+  cursor_tracking_off()
+  remove_tray_owner()
+  let svc = run_status("systemctl --user stop screen-kacha.service")
+  if svc != 0 {
+    eprintln(
+      "停 screen-kacha.service 失败（退出码 \{svc}），照常退出托盘",
+    )
+  }
+  let tray = run_status(
+    "systemctl --user stop --no-block screen-kacha-tray.service",
+  )
+  if tray != 0 {
+    eprintln(
+      "停 screen-kacha-tray.service 失败（退出码 \{tray}），照常退出托盘",
+    )
+  }
 }
 
 ///|
@@ -426,8 +458,6 @@ fn main raise {
       }
     },
   )
-  // 退出项的文案取决于托盘是否开机自启：先占位，勾选时同步改
-  let quit_ref : Ref[@menu.ItemHandle?] = Ref(None)
   let cb_boot = t.checkbox(
     "boot",
     "开机启动（使用 systemd）",
@@ -450,17 +480,6 @@ fn main raise {
         )
         item.set_checked(!on)
         return
-      }
-      match quit_ref.val {
-        Some(q) =>
-          q.set_title(
-            if on {
-              "退出托盘（直到下次开机）"
-            } else {
-              "退出托盘"
-            },
-          )
-        None => ()
       }
     },
   )
@@ -513,26 +532,22 @@ fn main raise {
   t.separator()
   // 左键点图标直接开页面
   t.on_click(fn(_x, _y) { sh("xdg-open '\{base}/'") })
-  let quit_label = if tray_autostart() {
-    "退出托盘（直到下次开机）"
-  } else {
-    "退出托盘"
-  }
-  let quit_item = t.on("quit", quit_label, fn(_) {
-    // 退出前把光标跟踪收掉。
-    //
-    // 不收的话：脚本还挂在 KWin 里、helper 进程还在跑、坐标还在刷新，
-    // 而唯一能关掉它的入口（这个菜单）已经没了，用户只能重启 KWin
-    // 或重启机器。systemd 重启（SIGTERM）走的是另一条路，见下面
-    // watch_stop 那段。
-    cursor_tracking_off()
-    remove_tray_owner()
+  // 文案要如实：这一下不只是把图标从托盘上拿掉，服务也会一起停。
+  // 旧文案「退出托盘（直到下次开机）」想说的是「systemd 会把我拉回来」，
+  // 现在靠显式 stop 解决了那个问题，那句话就成了半句谎话。
+  t.on("quit", "停止服务并退出托盘", fn(_) {
+    quit_and_stop_units()
     exit_now(0)
   })
-  quit_ref.val = Some(quit_item)
+  |> ignore
   // systemd 重启（SIGTERM）不会走菜单的退出口，这里把收摊补上。
   // 不补的话：KWin 脚本还挂着、helper 还占着 D-Bus 名字，
   // 每重启一次托盘就多留一份，下次勾选会直接复用这个僵尸。
+  //
+  // 这条路只许收本地的东西，绝不许停 unit。SIGTERM 不只有「用户要停」这一种
+  // 来源：systemd 重启托盘、崩溃后自动拉起、`systemctl restart`，全都落到这里。
+  // 在这儿停服务的话，任何一次托盘重启都会顺手把服务带走 —— 服务本来跑得好好的，
+  // 用户也没点退出，屏幕就黑了。
   watch_stop()
   // 先写一次心跳再进循环：服务那边看到 tray.owner 就知道有个托盘在跑，
   // 不用干等第一个 tick。之后每 5 秒跟 tick 一起重写。
