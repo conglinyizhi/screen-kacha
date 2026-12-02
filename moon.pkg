@@ -16,6 +16,8 @@ import {
 
 supported_targets = "+native"
 
+pkgtype(kind: "library")
+
 options(
   // MCP SDK 用的是工具链内建的 core/async，要显式开启实验性包
   "allow-experimental-packages": true,

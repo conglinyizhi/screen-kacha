@@ -13,6 +13,8 @@ import {
 
 supported_targets = "+native"
 
+pkgtype(kind: "library")
+
 options(
   "native-stub": [ "image_shim.c" ],
   link: { "native": { "cc-link-flags": "-ljpeg -lwebp -lpng" } },
