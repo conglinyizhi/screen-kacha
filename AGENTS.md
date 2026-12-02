@@ -104,8 +104,15 @@ PipeWire 那头就把 buffer 池收了，指针当场变野。这时候再
 一个已经不属于我们的 buffer。判据是 `frame_age_ms` 长时间不涨，紧接着
 `fall_back` 那条路上 SIGSEGV。
 
-现在两道闸：`on_state_changed` 收到 `ERROR` / `UNCONNECTED` 就把 `held`
-置空，销毁路径干脆不还 buffer（`pw_stream_destroy` 会连同池一起回收）。
+**别按流状态判断 buffer 还能不能用。** 作废 buffer 的是 `clear_buffers()`：
+先 `emit_remove_buffer`，再 unmap，`spa_buffer` 结构体本身也一并 free。而节点
+消失的那一刻流状态可能停在 `PAUSED`（实测就是 2），甚至还是 `STREAMING`，
+按 `ERROR` / `UNCONNECTED` 判断根本命不中。
+
+唯一可信的信号是 `remove_buffer` 回调：挂上它，发现正是我们手里那个就把
+`held` 置空。它跑在 loop 线程，而读帧侧持着 `g.lock` 做 memcpy，所以它同时
+挡住「读到一半被 munmap」。销毁路径仍然不还 buffer —— `pw_stream_destroy`
+会连同池一起回收，多还一次只会把野指针递回去。
 
 **光标合成在 C 里，尺寸从 PNG 头里读。** 两套素材（无尾巴 / 带尾巴）尺寸不同，
 但代码里不写死宽高，换素材不用改常量。合成走 `moonimage` 的 `cursor_overlay`。

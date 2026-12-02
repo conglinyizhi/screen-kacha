@@ -118,6 +118,26 @@ static void on_process(void *userdata) {
     }
 }
 
+/* buffer 被收回时清掉我们手里那个指针。
+ *
+ * 这是唯一可信的「这块 buffer 不再属于我们」的信号。之前靠流状态判断
+ * （ERROR / UNCONNECTED）是错的：PipeWire 作废 buffer 走的是
+ * clear_buffers()（先 emit_remove_buffer，再 unmap_data，再把 n_buffers
+ * 置 0，spa_buffer 结构体本身也一并 free），而节点消失时流状态可能停在
+ * PAUSED 甚至还是 STREAMING —— 实测 portal 会话重建那一刻销毁路径读到的
+ * state 是 2，按状态判断完全命不中。
+ *
+ * 回调跑在 loop 线程；读帧侧持 g.lock 做 memcpy，munmap 会被这个回调卡在
+ * 锁后面等着，所以它同时挡住了「读一半被 unmap 拦腰截断」。 */
+static void on_remove_buffer(void *userdata, struct pw_buffer *buffer) {
+    struct pwshim *s = userdata;
+    pthread_mutex_lock(&s->lock);
+    if (s->held == buffer) {
+        s->held = NULL;
+    }
+    pthread_mutex_unlock(&s->lock);
+}
+
 static void on_param_changed(void *userdata, uint32_t id, const struct spa_pod *param) {
     struct pwshim *s = userdata;
     if (param == NULL || id != SPA_PARAM_Format) {
@@ -147,10 +167,9 @@ static void on_state_changed(void *userdata, enum pw_stream_state old,
     // 状态本身要留下来：查询侧在另一个线程，跟其它字段一样走锁
     pthread_mutex_lock(&s->lock);
     s->state = (int)state;
-    /* 流报错或者被断开时，node 那头已经把 buffer 池收了，我们手里这个
-     * pw_buffer 随即变成野指针。必须当场丢掉：读帧的几个入口（latest /
-     * save_raw / 宽高查询）都会解引用它，销毁路径还会把它还给 PipeWire。
-     * 这一步不能等 stop()：从流死到看门狗决定退回，中间有好几秒。 */
+    /* 这里按状态兜一层，但它不充分：实测流死那一刻状态可以是 PAUSED，
+     * 按状态判断会漏。真正兜住 buffer 寿命的是 on_remove_buffer，
+     * 这里只是顺手把明显已经不能用的状态也清掉。 */
     if (state == PW_STREAM_STATE_ERROR || state == PW_STREAM_STATE_UNCONNECTED) {
         s->held = NULL;
     }
@@ -165,6 +184,7 @@ static const struct pw_stream_events stream_events = {
     .state_changed = on_state_changed,
     .param_changed = on_param_changed,
     .process = on_process,
+    .remove_buffer = on_remove_buffer,
 };
 
 /* 按 0600 开一个输出文件。
