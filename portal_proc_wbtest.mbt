@@ -68,6 +68,22 @@ async test "portal: force 跳过缓存，也不删掉 node 文件" {
   let path = "\{dir}/portal.node"
   assert_eq(@util.write_atomic_text(path, "111"), 0)
 
+  // 起一个「假助手」，让 `portal_helper_alive()` 看得见。
+  //
+  // 它靠 `pgrep -f "/screen-kacha-portal --out"` 匹配命令行，所以这里把一个
+  // 带空格的参数原样塞进 argv：/proc 里的命令行按空格拼起来正好含这一串。
+  // 不这么做的话，这条用例在「机器上真没有助手」的环境里会走到「没人会写
+  // 文件」那条快路，等不到下面那个 300ms 后重写的动作 —— 而 CI 机器上
+  // 恰好没有助手，只有开发机上才跑得过。
+  let fake = @process.spawn_orphan("/bin/sh", [
+    // 尾巴上的 `:` 是必需的：`sh -c "sleep 8"` 会被 shell 优化成直接
+    // exec sleep，argv 一换，pgrep 就再也看不见这一串了。
+    "-c", "sleep 8; :", "sh", "/screen-kacha-portal --out",
+  ]) catch {
+    _ => -1
+  }
+  defer (if fake > 0 { let _ = kill_term(fake) })
+
   let mut file_alive_midway = false
   @async.with_task_group() <| group => {
     group.spawn_bg() <| async fn() {
@@ -88,4 +104,15 @@ async test "portal: force 跳过缓存，也不删掉 node 文件" {
   assert_true(file_alive_midway)
 
   wipe(dir)
+}
+
+///|
+/// 等待轮数分三档：孤儿缓存一轮都不等（重启慢的根源），助手在就等满，
+/// 冷启动给一小段宽限。
+test "portal: 等待轮数按情形分三档" {
+  assert_eq(portal_wait_rounds(true, false), 0)
+  assert_eq(portal_wait_rounds(false, true), 60)
+  assert_eq(portal_wait_rounds(false, false), 6)
+  // 两个都为真时「孤儿」优先：缓存写了但写它的进程已经不在，等也白等
+  assert_eq(portal_wait_rounds(true, true), 0)
 }

@@ -60,6 +60,27 @@ fn rewritten_since(path : String, since_ns : Int64) -> Bool {
 ///
 /// `force`：缓存不可信，只认「这一轮之后新写出来的 node」。
 /// 看门狗重连时走这条路 —— 缓存里那个 id 正是刚死掉的那条流。
+
+///|
+/// ② 那一段最多等几轮（每轮 500 毫秒）。
+///
+/// 三种情形分开，原因是等待的价值完全不同：
+/// - `orphaned`：缓存是我们自己拉起、又跟着我们被收掉的助手写的。它已经
+///   不在，没人会去重写文件，一轮都不该等（这就是重启慢 30 秒的根源）。
+/// - `helper_alive`：助手在，可能正建会话，值得等满 60 轮（30 秒）。
+/// - 都不是：冷启动，autostart 可能在我们之后一两秒才起来。等三秒，
+///   既给它机会，又不至于和它抢着各拉一个（两个助手会互相抢会话）。
+pub fn portal_wait_rounds(orphaned : Bool, helper_alive : Bool) -> Int32 {
+  if orphaned {
+    0
+  } else if helper_alive {
+    60
+  } else {
+    6
+  }
+}
+
+///|
 pub async fn acquire_portal_node(dir : String, force~ : Bool = false) -> Int32? {
   let out = "\{dir}/portal.node"
   let paths = @util.runtime_paths()
@@ -107,13 +128,7 @@ pub async fn acquire_portal_node(dir : String, force~ : Bool = false) -> Int32? 
   // 现在没人在跑，等满 30 秒也等不到。原来这里不分青红皂白等满 60 轮，
   // 于是每次 `systemctl restart` 都要空转 30 秒才去拉新助手（实测
   // 30.8 秒才切回 pipewire，其中 30 秒全耗在这一段）。
-  let grace_rounds = if orphaned {
-    0
-  } else if helper_alive {
-    60
-  } else {
-    6 // 冷启动：给 autostart 三秒，别和它抢着各拉一个
-  }
+  let grace_rounds = portal_wait_rounds(orphaned, helper_alive)
   for k = 0; k < grace_rounds; k = k + 1 {
     @async.sleep(500)
     let id = parse_node_id(read_bytes_or_empty(out))

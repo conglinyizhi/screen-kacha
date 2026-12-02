@@ -102,6 +102,8 @@ pub fn peer_ip(String) -> String
 
 pub fn portal_step(Bool) -> PortalStep
 
+pub fn portal_wait_rounds(Bool, Bool) -> Int32
+
 pub fn pressure_is_high(Int32?, Int32?, Int32?, Int32) -> Bool
 
 pub fn process_tail(String) -> String
