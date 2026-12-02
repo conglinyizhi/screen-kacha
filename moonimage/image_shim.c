@@ -24,6 +24,13 @@
 #include <setjmp.h>
 #include <webp/encode.h>
 
+/* 一张 PNG 允许展开成多少像素。
+ *
+ * 2^28 = 268435456。8K（7680×4320）才 3300 万像素，还有 8 倍余量；
+ * 而 2^28 × 4 字节正好是 1 GiB，留在 int 能表示的范围内 ——
+ * 这样下面的 (uint64_t)w * h 和调用方 `pw * ph` 都不会溢出。 */
+#define MOONIMAGE_MAX_PX ((uint64_t)1 << 28)
+
 /* 建一个只有本用户能读的输出文件。
  *
  * 直接用 fopen(path,"wb") 会用 0666 & ~umask，常态就是 0644：同一台机器上
@@ -151,9 +158,15 @@ static box_tab *box_tab_build(int n, int m) {
  *
  * 竖 pass 按行累加而不是按列：一列一列读会让 CPU 缓存完全失效，
  * 实测慢三倍。这里先把一整个目标行累加到 int32 缓冲，再统一除权重。
+ *
+ * 返回 0 成功，-1 失败（这七处 return 全是分配失败）。失败时已经把自己
+ * 分配出去的内存全部释放，dst 的内容是未定义的 —— 调用方必须当失败处理。
+ * 这条返回值是后加的：原来它返回 void，内存吃紧时中间那几块缓冲分配失败、
+ * 直接 return，调用方照样拿没写完的 dst 去编码，产出一张纯灰的 JPEG 还报
+ * 成功。实测只让「1920*90*4」那一块分配失败，就能稳定复现整张 (90,90,90)。
  */
-static void bgra_to_rgb_scaled(const uint8_t *src, int sw, int sh, uint8_t *dst,
-                               int dw, int dh) {
+static int bgra_to_rgb_scaled(const uint8_t *src, int sw, int sh, uint8_t *dst,
+                              int dw, int dh) {
   const uint8_t *base = src;
   uint8_t *owned = NULL;
 
@@ -162,11 +175,11 @@ static void bgra_to_rgb_scaled(const uint8_t *src, int sw, int sh, uint8_t *dst,
     uint8_t *mid = NULL;
     if (dh != sh) {
       mid = (uint8_t *)malloc((size_t)sw * dh * 4);
-      if (mid == NULL) return;
+      if (mid == NULL) return -1;
       box_tab *vt = box_tab_build(sh, dh);
-      if (vt == NULL) { free(mid); return; }
+      if (vt == NULL) { free(mid); return -1; }
       int32_t *acc = (int32_t *)malloc((size_t)sw * 4 * sizeof(int32_t));
-      if (acc == NULL) { free(mid); box_tab_free(vt); return; }
+      if (acc == NULL) { free(mid); box_tab_free(vt); return -1; }
       for (int y = 0; y < dh; y++) {
         size_t n4 = (size_t)sw * 4;
         memset(acc, 0, n4 * sizeof(int32_t));
@@ -197,16 +210,16 @@ static void bgra_to_rgb_scaled(const uint8_t *src, int sw, int sh, uint8_t *dst,
 
     if (dw != sw) {
       uint8_t *out = (uint8_t *)malloc((size_t)dw * hh * 4);
-      if (out == NULL) { free(mid); return; }
+      if (out == NULL) { free(mid); return -1; }
       box_tab *ht = box_tab_build(sw, dw);
-      if (ht == NULL) { free(mid); free(out); return; }
+      if (ht == NULL) { free(mid); free(out); return -1; }
       /* 权重一次性转成定点整数，内层循环就不用碰浮点了 */
       int32_t *iw_tab = (int32_t *)malloc((size_t)dw * ht->max_taps * sizeof(int32_t));
       int32_t *iw_sum = (int32_t *)malloc((size_t)dw * sizeof(int32_t));
       double *iw_inv = (double *)malloc((size_t)dw * sizeof(double));
       if (iw_tab == NULL || iw_sum == NULL || iw_inv == NULL) {
         free(iw_tab); free(iw_sum); free(iw_inv);
-        box_tab_free(ht); free(mid); free(out); return;
+        box_tab_free(ht); free(mid); free(out); return -1;
       }
       for (int x = 0; x < dw; x++) {
         int32_t sum = 0;
@@ -263,6 +276,7 @@ static void bgra_to_rgb_scaled(const uint8_t *src, int sw, int sh, uint8_t *dst,
     dst[i * 3 + 2] = base[i * 4 + 0];
   }
   free(owned);
+  return 0;
 }
 
 /*
@@ -308,7 +322,13 @@ static int encode_bgra(const uint8_t *bgra, int w, int h, int dst_w,
 
   uint8_t *rgb = (uint8_t *)malloc((size_t)dw * dh * 3);
   if (rgb == NULL) return 3;
-  bgra_to_rgb_scaled(bgra, w, h, rgb, dw, dh);
+  /* 缩放自己也有几块临时缓冲要分配。它失败时 dst 里是没有意义的旧堆内容，
+   * 绝不能接着编 —— 那样会产出一张「成功」的纯色图。归到和 rgb 分配失败
+   * 同一个错误码：都是「内存不够，这一帧编不出来」。 */
+  if (bgra_to_rgb_scaled(bgra, w, h, rgb, dw, dh) != 0) {
+    free(rgb);
+    return 3;
+  }
 
   if (webp) {
     uint8_t *out = NULL;
@@ -336,12 +356,20 @@ static int encode_bgra(const uint8_t *bgra, int w, int h, int dst_w,
    * 而不是让这次请求返回 500。 */
   jerr.pub.error_exit = jpeg_fail;
   jerr.pub.output_message = jpeg_quiet;
-  FILE *fp = NULL;
+  /* setjmp 之后才赋值的自动变量必须是 volatile，否则 error_exit 长跳回来时
+   * 读到的值不确定（编译器可以只把它们放在寄存器里）。
+   *
+   * created 决定要不要 destroy：jpeg_create_compress 自己 OOM 时它还是 0，
+   * 这时候对没初始化过的 cinfo 调 jpeg_destroy_compress 就是拿垃圾指针去
+   * free —— 内存本来就不够，再崩一次，比静默失败更难查。 */
+  FILE *volatile fp = NULL;
+  volatile int created = 0;
   int failed = 0;
   if (setjmp(jerr.jb)) {
     failed = 1;
   } else {
     jpeg_create_compress(&cinfo);
+    created = 1;
     fp = create_private(out_path);
     if (fp == NULL) {
       jpeg_destroy_compress(&cinfo);
@@ -367,7 +395,7 @@ static int encode_bgra(const uint8_t *bgra, int w, int h, int dst_w,
     jpeg_finish_compress(&cinfo);
   }
   if (fp != NULL) fclose(fp);
-  jpeg_destroy_compress(&cinfo);
+  if (created) jpeg_destroy_compress(&cinfo);
   free(rgb);
   return failed ? 7 : 0;
 }
@@ -434,13 +462,16 @@ static uint8_t *decode_jpeg_bgra(const char *path, int *out_w, int *out_h) {
    * 清理路径拿它们 free，轻则漏 free（畸形图每次几 MB），重则 free 野指针。 */
   uint8_t * volatile bgra = NULL;
   uint8_t * volatile row = NULL;
+  /* 跟 jpeg_header_dims 一样：create 之前 error_exit 也可能跳回来
+   * （比如分配内存失败），那时 cinfo 还是没初始化的栈内容，不能 destroy。 */
+  volatile int created = 0;
 
   cinfo.err = jpeg_std_error(&jerr.pub);
   jerr.pub.error_exit = jpeg_fail;
   jerr.pub.output_message = jpeg_quiet;
 
   if (setjmp(jerr.jb)) {
-    jpeg_destroy_decompress(&cinfo);
+    if (created) jpeg_destroy_decompress(&cinfo);
     free(bgra);
     free(row);
     fclose(fp);
@@ -448,6 +479,7 @@ static uint8_t *decode_jpeg_bgra(const char *path, int *out_w, int *out_h) {
   }
 
   jpeg_create_decompress(&cinfo);
+  created = 1;
   jpeg_stdio_src(&cinfo, fp);
   jpeg_read_header(&cinfo, TRUE);
   cinfo.out_color_space = JCS_RGB;
@@ -537,6 +569,19 @@ static uint8_t *decode_png_rgba(const char *path, int *out_w, int *out_h) {
   int ctype = 0;
   png_get_IHDR(png, info, &w, &h, &depth, &ctype, NULL, NULL, NULL);
 
+  /* 尺寸先过闸再往下走。
+   *
+   * w、h 全部来自文件头：一个 60000×60000 的 PNG 几十字节就能构造出来，
+   * 展开成 RGBA 是 14.4 GB。这里不能指望后面的 malloc 兜底 —— Linux 的
+   * overcommit 会让 malloc 当场返回成功，真正的物理页是在 png_read_image
+   * 逐行写进去时才摸到的，结果不是「这次调用失败」，而是整台机器被拖进
+   * 换页，服务一起僵住。所以判据放在分配之前，按像素数写。 */
+  if (w == 0 || h == 0 || (uint64_t)w * (uint64_t)h > MOONIMAGE_MAX_PX) {
+    png_destroy_read_struct(&png, &info, NULL);
+    fclose(fp);
+    return NULL;
+  }
+
   /* 统一成 8 位 RGBA：调色板展开、低位深补齐、灰度转 RGB、没有 alpha 就补一个 */
   png_set_expand(png);
   png_set_strip_16(png);
@@ -590,8 +635,11 @@ static uint8_t *decode_frame_bgra(const char *path, int *w, int *h) {
     free(rgba);
     return NULL;
   }
-  int n_px = pw * ph;
-  for (int i = 0; i < n_px; i++) {
+  /* decode_png_rgba 已经按像素数封顶（≤ MOONIMAGE_MAX_PX），这里再按 size_t
+   * 算一遍：上限哪天调大，`int pw * ph` 会先溢出成负数、循环变成一次都不跑，
+   * 症状是「图是全黑的」而不是「分配失败」，很难往这里想。 */
+  size_t n_px = (size_t)pw * (size_t)ph;
+  for (size_t i = 0; i < n_px; i++) {
     bgra[i * 4 + 0] = rgba[i * 4 + 2];
     bgra[i * 4 + 1] = rgba[i * 4 + 1];
     bgra[i * 4 + 2] = rgba[i * 4 + 0];

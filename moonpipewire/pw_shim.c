@@ -370,7 +370,11 @@ int32_t moonbit_pw_shim_latest(uint8_t *dst, int32_t cap) {
     if (g.held != NULL) {
         struct spa_buffer *buf = g.held->buffer;
         uint32_t size = buf->datas[0].chunk->size;
-        if (size > 0 && (int32_t)size <= cap) {
+        /* 两边都是无符号比：size 是 uint32_t，写成 (int32_t)size <= cap
+         * 时，一个 ≥ 2^31 的尺寸会先变成负数，比较结果恒真，接着 memcpy
+         * 就按 caller 的 cap 之外的长度读 —— 源缓冲没这么大就是越界读。
+         * cap 进来时已经保证 > 0，直接转 uint32_t 不会变负。 */
+        if (size > 0 && size <= (uint32_t)cap) {
             memcpy(dst, buf->datas[0].data, size);
             n = (int32_t)size;
         }
@@ -445,6 +449,11 @@ const char *moonbit_pw_shim_error(void) {
  * 返回写入字节数，没有帧返回 0。 */
 MOONBIT_FFI_EXPORT
 int32_t moonbit_pw_save_raw(const char *path) {
+    /* 和 latest 同一个闸：流没起来就当没有帧。少这一道，旧流已经销毁、
+     * 新流还没建的空档里，会去读一个属于上一轮的 held。 */
+    if (!g.started) {
+        return 0;
+    }
     int32_t n = 0;
     pthread_mutex_lock(&g.lock);
     if (g.held != NULL) {
@@ -486,6 +495,8 @@ static int32_t saved_h = 0;
 MOONBIT_FFI_EXPORT
 int32_t moonbit_pw_save_raw_consistent(const char *path) {
   if (path == NULL || *path == 0) return -1;
+  /* 同上：没有流就没有帧，返回值沿用本函数的「失败/没帧」约定（-1）。 */
+  if (!g.started) return -1;
   int32_t n = -1;
   pthread_mutex_lock(&g.lock);
   if (g.held != NULL) {
