@@ -92,25 +92,31 @@ async fn pump_loop(
   idle_interval_ms : Int32,
 ) -> Unit {
   let mut last_fails = store.fails()
-  // 推模式的帧龄按流真正送来的帧序号算，不按 JPEG 缓存（见 StreamClock）
-  let clock = @store.StreamClock::new(store.stream_seq(), @async.now())
-  // 流状态也要换算出持续时间：宽限期靠它，只看「这一轮是不是 streaming」
-  // 会在协商那一瞬间就误判死。
-  let state_clock = @store.StreamStateClock::new(@async.now())
+  // 推模式的两个时钟绑在一起，由拉变推的那一轮自动重开（见 PumpClocks）。
+  //
+  // 基准原来取在泵启动这一刻：那时候来源还是拉模式，`stream_seq()` 恒返回 0，
+  // portal 十几秒后把流连上，第一轮 observe 算出的帧龄是「进程跑了多久」，
+  // 直接超过 5 秒阈值 → 判死 → 白等 10 秒恢复 → 掉回 spectacle。
+  // 表现是开机后第一次连上 PipeWire 必然退回慢路径。
+  let clocks = @store.PumpClocks::new(store.stream_seq(), @async.now())
   for ;; {
-    if store.push_source() {
+    // 每一轮都要喂，拉模式那几轮也不能省：`push` 这个字段要跟着来源走，
+    // 不然退回拉模式之后再连上推模式，就认不出「刚变过来」。
+    let now = @async.now()
+    let push = store.push_source()
+    let (age, since_streaming) = clocks.observe(
+      push,
+      store.stream_seq(),
+      @store.is_streaming(store.stream_state()),
+      now,
+    )
+    if push {
       // 推模式：帧自己会来，泵不用去要。
       //
       // 但必须盯着。原来是这里一句 `sleep(1000); continue` 就算完：
       // 流悄悄死掉时不会有任何一次采集失败（shim 会把上一帧再写一遍，
       // `capture` 照样「成功」），`/health` 就一直说 ok、fails 是 0、
       // err 是空的，而画面永远停在那一帧上。
-      let now = @async.now()
-      let age = clock.observe(store.stream_seq(), now)
-      let since_streaming = state_clock.observe(
-        @store.is_streaming(store.stream_state()),
-        now,
-      )
       match
         store.watchdog(age, since_streaming, async fn() -> Int32? {
           if pw_node > 0 {
@@ -124,13 +130,10 @@ async fn pump_loop(
             store.recover_push_stream(portal_dir)
           }
         }) {
-        Recovered => {
+        Recovered =>
           // 重连之后两个窗口都重开：新流还要协商，旧的「停了多久」
           // 不能带进新流，否则刚连上就又被判死一次。
-          let t = @async.now()
-          clock.reset(t)
-          state_clock.reset(t)
-        }
+          clocks.reset(@async.now())
         _ => ()
       }
       @async.sleep(1000)
@@ -389,6 +392,19 @@ async fn main {
   let cleaned_tmp = @store.clean_stale_frames(shm, "out-", "")
   if cleaned_tmp > 0 {
     eprintln("清掉上次运行留下的临时输出 \{cleaned_tmp} 个")
+  }
+  // 抓帧的「半截帧文件」（`Store::shot_tmp` 那套：先写临时文件再 rename）。
+  // rename 之前被杀会留下一个，而文件名带 pid 和时间，下一次运行不会覆盖它：
+  // 不扫就一直在内存盘上躺着。
+  let cleaned_partial = @store.clean_stale_frames(
+    shm,
+    "\{base_name(shot_path)}.tmp.",
+    "",
+  )
+  if cleaned_partial > 0 {
+    eprintln(
+      "清掉上次运行留下的半截帧文件 \{cleaned_partial} 个",
+    )
   }
   let wl_dir = @store.default_runtime_dir()
   let use_pw = pw_node > 0

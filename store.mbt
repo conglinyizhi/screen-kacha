@@ -177,6 +177,19 @@ pub fn capture_too_soon(last_capture_ms : Int64, now_ms : Int64) -> Bool {
 ///|
 /// 保证有一帧不旧于 max_age_ms 的画面
 pub async fn Store::ensure(self : Store, max_age_ms : Int64) -> Unit {
+  self.ensure_frame(max_age_ms, throttle=false)
+}
+
+///|
+/// 采集的实际入口：抢锁 → 再判一次 → 抓。
+///
+/// `throttle` 是「这次抓帧受不受请求侧的频率上限约束」。泵不受（它的节奏由
+/// `--pump` 定，是运维自己选的），请求侧受。
+async fn Store::ensure_frame(
+  self : Store,
+  max_age_ms : Int64,
+  throttle~ : Bool,
+) -> Unit {
   if self.fresh(max_age_ms) {
     return
   }
@@ -184,6 +197,16 @@ pub async fn Store::ensure(self : Store, max_age_ms : Int64) -> Unit {
   defer self.lock.release()
   // 抢到锁之后再判一次，把并发请求合并成一次采集
   if self.fresh(max_age_ms) {
+    return
+  }
+  // 频率上限也必须在锁内判。
+  //
+  // 原来这一判在抢锁之前：一批并发请求全都看到「距上次抓帧超过 250ms」，
+  // 于是全都排队进锁，各自抓一次 —— 上限等于没有，一串 curl 就能把机器
+  // 按住（spectacle 一次七八百毫秒，全在采集锁里）。挪进来之后，第一个
+  // 抓完刷新了 `last_capture`，后面排队的要么直接用新帧（上面的 fresh），
+  // 要么被这一行挡住。
+  if throttle && capture_too_soon(self.last_capture, @async.now()) {
     return
   }
   self.capture()
@@ -296,31 +319,32 @@ async fn Store::capture_spectacle(self : Store, t0 : Int64) -> Unit {
   // 不带 -k 的话，spectacle 卡在不可中断的地方不响应 TERM，
   // timeout 自己也不返回（实测：`timeout 2 bash -c "trap '' TERM; sleep 8"`
   // 真的跑满 8 秒），这层兜底就是漏的，采集锁会被一直握着。
+  // 写临时文件再换名：spectacle 是先建文件再往里写，而请求侧在采集锁外
+  // 读 `self.shot`，直写最终路径就会让它们读到半个 JPEG（见 `publish_shot`）。
+  let tmp = self.shot_tmp()
   let code = @process.run("/usr/bin/timeout", [
-    "-k",
-    "1",
-    "3",
-    "/usr/bin/spectacle",
-    "-f",
-    "-b",
-    "-n",
-    "-p",
-    "-o",
-    self.shot,
+    "-k", "1", "3", "/usr/bin/spectacle", "-f", "-b", "-n", "-p", "-o", tmp,
   ]) catch {
     err => {
+      remove_quietly(tmp)
       self.record_fail("spectacle 调用失败: \{err}")
       return
     }
   }
   if code == 124 {
+    remove_quietly(tmp)
     self.record_fail(
       "spectacle 超过 8 秒未完成（多半被别的抓帧进程占着），已中止",
     )
     return
   }
   if code != 0 {
+    remove_quietly(tmp)
     self.record_fail("spectacle 退出码 \{code}")
+    return
+  }
+  if !self.publish_shot(tmp) {
+    // 换名失败已经记过账了，这里别再报一次「读帧文件失败」
     return
   }
   let data = try {
@@ -550,6 +574,57 @@ pub fn Store::next_tmp(self : Store, ext : String) -> String {
 }
 
 ///|
+/// 抓帧写到哪：和最终文件同目录的临时文件。
+///
+/// 同目录是硬要求。`rename` 只有在同一个文件系统内才是原子的，跨目录会拿到
+/// EXDEV，那就只能退化成「读完再写一遍」，等于没做这件事。帧目录和临时输出
+/// 目录现在恰好是同一个（都来自 `--shm`），但这个函数不依赖这个巧合。
+///
+/// 结尾故意保住 `.jpg`：spectacle 按扩展名决定输出格式，换个后缀它要么写不出来，
+/// 要么写成别的格式，读回来是一张能过 JPEG 头、解出来全黑的东西。
+fn Store::shot_tmp(self : Store) -> String {
+  self.seq += 1
+  "\{self.shot}.tmp.\{@async.now()}-\{current_pid()}-\{self.seq}.jpg"
+}
+
+///|
+/// 删文件，删不掉就算了。
+///
+/// 临时文件清不掉不该继续升级成「采集失败」：那条账是给「画面怎么了」用的，
+/// 混进一个「磁盘满导致临时文件删不掉」只会把排障带到别处去。
+async fn remove_quietly(path : String) -> Unit {
+  @fs.remove(path) catch {
+    _ => ()
+  }
+}
+
+///|
+/// 把抓好的临时文件原子地换到最终路径上。
+///
+/// 为什么必须换名：`self.shot` 是一条「抓帧写、请求读」共用的路径。
+/// spectacle 和 `bgra_to_jpeg` 都是先建文件再往里写，而请求侧在采集锁外读它
+/// （`jpeg_to_file`、`image_dims`）—— 撞上写入窗口就读到半个 JPEG：
+/// 轻则一张糊图，重则解码失败回 500。只在并发起来、抓帧又慢的时候偶发，
+/// 事后从日志上完全看不出规律。
+///
+/// 换名之后读方只可能看到「上一帧」或者「这一帧」，不存在中间态。
+async fn Store::publish_shot(self : Store, tmp : String) -> Bool {
+  try {
+    @fs.rename(tmp, self.shot)
+    true
+  } catch {
+    err => {
+      // 失败就把临时文件删掉：帧目录是内存盘，半截文件不会自己消失。
+      // 旧帧还留在 `self.shot` 上，继续服务比报一张坏图好。
+      remove_quietly(tmp)
+      // 换名失败是原因，别记成「读帧文件失败」—— 那是下一步才会发生的事
+      self.record_fail("帧文件换名失败: \{err}")
+      false
+    }
+  }
+}
+
+///|
 /// 当前进程号，来自 C 的 getpid()。
 fn current_pid() -> Int32 {
   current_pid_raw()
@@ -678,18 +753,61 @@ pub fn default_runtime_dir() -> String {
 /// 用 PipeWire 的常驻流取帧：把最新原始帧落盘，再用 moonimage 转成 JPEG。
 
 ///|
+/// 清掉原始帧缓存：记录和磁盘上的文件一起清。
+///
+/// 降级的两条路都必须清。一是内存：一帧 BGRA 8MB，降级之后 `pw_raw()` 因为
+/// `src` 已经不是推模式而不再返回它们，文件既没人读也没人删。二是正确性：
+/// 重连成功到下一次抓帧之间（默认 1.5 秒）要是记录还在，`?w=` 那种请求会拿
+/// 故障前那帧去缩放，而 `/snapshot.jpg` 已经是新画面 —— 同一个 URL 的两个
+/// 变体差了一个时刻，看图的人只会以为自己的参数错了。
+async fn Store::clear_raw(self : Store) -> Unit {
+  match self.pw_state.raw_frame {
+    Some((path, _, _)) => remove_quietly(path)
+    None => ()
+  }
+  match self.pw_state.raw_prev {
+    Some(path) => remove_quietly(path)
+    None => ()
+  }
+  self.pw_state.raw_frame = None
+  self.pw_state.raw_prev = None
+}
+
+///|
+/// 从推模式降级到拉模式：所有收尾一次做完，返回降到的那个来源。
+///
+/// 断流这一步不能省：不断的话那条 screencast 会话一直被我们占着，
+/// 而 `src` 已经是拉模式，`portal_bg` 过一会儿还会再申请一个 node，
+/// 于是两个助手各起一条流。这个后果写在最早的 `fall_back` 注释里，
+/// 但 `pw_failed` 那条降级路一直没跟上。
+///
+/// 只做状态收尾 + 一行日志，不记失败：记失败的口径两条路不一样（一条是
+/// 「连续失败三次」，一条是「看门狗判死且救不回来」），混进来会写出两条
+/// 互相矛盾的原因。
+async fn Store::demote(self : Store, why : String) -> FrameSource {
+  let next = self.pull_source()
+  self.src = next
+  self.pw_state.fails = 0
+  self.dead_rounds = 0
+  self.pw_state.stream.disconnect()
+  self.clear_raw()
+  eprintln("PipeWire 降级到 \{next.label()}：\{why}")
+  next
+}
+
+///|
 /// PipeWire 取帧失败：**连续** 3 次才切回 spectacle。
 ///
 /// 「连续」靠 `record_ok` 里清零 `pw_fails` 来保证，别把那一行删了，
 /// 删了就退化成「累计」，偶发抖动也能把快路径永久打掉。
-fn Store::pw_failed(self : Store, why : String) -> Unit {
+async fn Store::pw_failed(self : Store, why : String) -> Unit {
   self.pw_state.fails = self.pw_state.fails + 1
   if self.pw_state.fails >= 3 {
-    let next = self.pull_source()
-    self.src = next
-    eprintln(
-      "PipeWire 连续失败 \{self.pw_state.fails} 次，回落到 \{next.label()}: \{why}",
-    )
+    // 降级的收尾走 `demote`，和看门狗那条路共用一份实现。
+    // 原来这里只改 `src`：流还攥着（那条 screencast 会话一直被占着，
+    // `portal_bg` 过一会儿再申请还会各起一个助手），原始帧也留着
+    // （`?w=` 请求会拿故障前那帧去缩放）。两条降级路径迟早再分叉。
+    let _ = self.demote("连续失败 \{self.pw_state.fails} 次：\{why}")
   }
   self.record_fail(why)
 }
@@ -729,9 +847,7 @@ async fn Store::capture_pipewire(self : Store, t0 : Int64) -> Unit {
   // 文件就没了。留一帧的余量足够：请求拿到路径到读完只有几毫秒，
   // 而泵最快 500ms 才换一次帧。
   match self.pw_state.raw_prev {
-    Some(old) => {
-      let _ = @fs.remove(old) catch { _ => () }
-    }
+    Some(old) => remove_quietly(old)
     None => ()
   }
   self.pw_state.raw_prev = match self.pw_state.raw_frame {
@@ -739,8 +855,16 @@ async fn Store::capture_pipewire(self : Store, t0 : Int64) -> Unit {
     None => None
   }
   self.pw_state.raw_frame = Some((raw, w, h))
-  if !@image.bgra_to_jpeg(raw, w, h, 0, JPEG_QUALITY, self.shot) {
+  // JPEG 也走「临时文件 + 换名」。这条路径上 `self.shot` 照样会被请求侧读到：
+  // 推模式刚连上、还没抓过第一帧时 `pw_raw()` 是 None，请求就退回去读它。
+  let jpg = self.shot_tmp()
+  if !@image.bgra_to_jpeg(raw, w, h, 0, JPEG_QUALITY, jpg) {
+    // 转码失败时可能已经建了个空文件（同 `read_result` 里的注释）
+    remove_quietly(jpg)
     self.pw_failed("moonimage 转码失败")
+    return
+  }
+  if !self.publish_shot(jpg) {
     return
   }
   let data = try {
@@ -763,17 +887,11 @@ async fn Store::capture_pipewire(self : Store, t0 : Int64) -> Unit {
 ///|
 /// 请求驱动的取帧：比 `ensure` 多一道频率上限。
 ///
-/// 后台泵仍然走 `ensure`，不受这个限制：泵的节奏由 `--pump` 控制，是运维
+/// 限速判定在 `ensure_frame` 的锁内做，这里只负责声明「我是请求侧」。
+/// 后台泵走 `ensure`，不受这个限制：泵的节奏由 `--pump` 控制，是运维
 /// 自己定的，不该被请求侧的策略改掉。
 pub async fn Store::ensure_request(self : Store, max_age_ms : Int64) -> Unit {
-  if self.fresh(max_age_ms) {
-    return
-  }
-  if capture_too_soon(self.last_capture, @async.now()) {
-    // 太近了，这次就用现有帧（可能是旧的），不抓
-    return
-  }
-  self.ensure(max_age_ms)
+  self.ensure_frame(max_age_ms, throttle=true)
 }
 
 ///|
@@ -929,7 +1047,13 @@ pub async fn Store::watchdog(
       self.dead_rounds = 1
       match recover() {
         Some(node) => {
-          self.record_fail("PipeWire \{why}，已重连 node=\{node}")
+          // 恢复成功不是一次失败：只记日志，不计失败、不写 err。
+          //
+          // 原来这里走的是 `record_fail`，于是每次成功重连都让 `/health`
+          // 报一次 ok: false、fails 也涨 1 —— 一次「修好了」被记成「又坏了
+          // 一次」，看板一片红而画面其实是好的。真没修好的情况不用在这里
+          // 记：下一轮还是没帧，会走 `fall_back` 那条路，那里记的是真失败。
+          eprintln("PipeWire \{why}，已重连 node=\{node}")
           Recovered
         }
         None => {
@@ -950,14 +1074,10 @@ pub async fn Store::watchdog(
 ///
 /// `why` 是判定给出的原因（`stall_reason`）：停帧和「流状态不对」是两回事，
 /// 都写成「没有新帧」会把排障的人引到帧龄上去。
-fn Store::fall_back(self : Store, why : String) -> Unit {
-  let next = self.pull_source()
-  self.src = next
-  self.pw_state.fails = 0
-  self.dead_rounds = 0
-  // 死掉的流要断掉：不断它就一直占着那条 screencast 会话，
-  // 之后 portal 再申请时拿到的可能还是同一条没人推送的 node。
-  self.pw_state.stream.disconnect()
+///
+/// 断流、清原始帧在 `demote` 里，和 `pw_failed` 那条降级路共用。
+async fn Store::fall_back(self : Store, why : String) -> Unit {
+  let next = self.demote(why)
   self.record_fail(
     "PipeWire \{why}，恢复没成功，已退回 \{next.label()} 取帧",
   )

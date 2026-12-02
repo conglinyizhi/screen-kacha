@@ -204,6 +204,15 @@ pub enum ProbeDecision {
   Skew
 }
 
+pub struct PumpClocks {
+  mut frame : StreamClock
+  state : StreamStateClock
+  mut push : Bool
+}
+pub fn PumpClocks::new(Int64, Int64) -> Self
+pub fn PumpClocks::observe(Self, Bool, Int64, Bool, Int64) -> (Int64, Int64)
+pub fn PumpClocks::reset(Self, Int64) -> Unit
+
 pub struct Region {
   x : Double
   y : Double

@@ -71,9 +71,13 @@ async test "看门狗：推模式流停帧、恢复不成就退回并记原因" 
 }
 
 ///|
-/// 恢复成功就留在推模式，但原因一样要留痕：
-/// `/health` 才说得清「它刚才死过一次，我救回来了」。
-async test "看门狗：推模式流停帧、恢复成功留在推模式但留原因" {
+/// 恢复成功就留在推模式，而且**不算一次失败**。
+///
+/// 这条以前是反的：恢复成功也走 `record_fail`，于是每救回来一次就让
+/// `/health` 报一次 ok: false、`fails` 涨 1 —— 「修好了」被记成「又坏了
+/// 一次」，看板一片红而画面是好的。恢复的痕迹留在 journal 里
+/// （一行「已重连 node=42」）；真没救回来会走 `fall_back`，那里记的才是失败。
+async test "看门狗：推模式流停帧、恢复成功不当成失败记账" {
   let store = Store::new(
     shot="/tmp/watchdog-test.jpg",
     fake=Some("/nonexistent-frame-for-test.png"),
@@ -83,7 +87,10 @@ async test "看门狗：推模式流停帧、恢复成功留在推模式但留�
   assert_true(out is Recovered)
   assert_eq(store.source(), "pipewire")
   assert_true(store.push_source())
-  assert_true(store.err().contains("node=42"))
+  // 救回来了就不该出现在失败账上：累计数、连续数、err 一律不动
+  assert_eq(store.fails(), 0)
+  assert_eq(store.consec_fails(), 0)
+  assert_eq(store.err(), "")
 }
 
 ///|
@@ -177,9 +184,11 @@ async test "看门狗：流状态不是 streaming 且过了宽限期，帧龄小
   assert_true(out is Recovered)
   assert_eq(tried, 1)
   assert_eq(store.source(), "pipewire")
-  // 原因要写清是流状态不对，不能写成「没有新帧」—— 帧龄这会儿是好的
-  assert_true(store.err().contains("不是 streaming"))
-  assert_false(store.err().contains("没有新帧"))
+  // 判定原因（「流状态不是 streaming」）有 `stall_reason` 的单测钉着措辞，
+  // 这里只确认恢复成功没把它当失败写进 err：帧龄这会儿是好的，
+  // 恢复也成功了，`/health` 不该因为这件事变成红的
+  assert_eq(store.err(), "")
+  assert_eq(store.fails(), 0)
 }
 
 ///|
@@ -203,4 +212,174 @@ async test "看门狗：流状态不是 streaming 但还在宽限期内不动" {
   assert_eq(store.source(), "pipewire")
   assert_eq(store.err(), "")
   assert_eq(store.fails(), 0)
+}
+
+///|
+/// 换名成功：临时名字变成最终帧，临时文件不留下。
+///
+/// 这条钉的是「同目录 + 换名」这件事本身。spectacle 那条路真跑一次要桌面和
+/// 七八百毫秒，但换名这一步是纯文件操作，单独测得起。
+async test "帧文件换名：内容落到最终路径，临时文件不留" {
+  // 每个测试用自己的目录：测试并发跑，路径撞上会互相删文件
+  let dir = "/tmp/ssmb-tmp-publish-a"
+  let store = Store::new(shot="\{dir}/latest.jpg", tmp_dir=dir)
+  @fs.mkdir(dir, permission=0o700, recursive=true) catch {
+    _ => ()
+  }
+  let tmp = store.shot_tmp()
+  // 临时文件必须和最终文件同一个目录：跨目录 rename 会拿到 EXDEV，
+  // 那就不是原子替换了（这条是整个改法的前提）
+  assert_true(tmp.has_prefix("\{dir}/latest.jpg.tmp."))
+  @fs.write_file(tmp, b"frame-bytes", create_mode=CreateOrTruncate) catch {
+    _ => ()
+  }
+  assert_true(store.publish_shot(tmp))
+  let got = @fs.read_file(store.shot()).binary() catch { _ => b"" }
+  assert_eq(got, b"frame-bytes")
+  assert_false(@fs.exists(tmp) catch { _ => true })
+}
+
+///|
+/// 换名失败：临时文件清掉、原因写清楚，别留下半截文件在内存盘上。
+///
+/// 失败路径最容易写漏：写成功谁都会，写到一半失败时留在帧目录里的半截文件
+/// 不会自己消失，而 `/run` 是内存盘。
+async test "帧文件换名失败：临时文件清掉，原因记成换名失败" {
+  let dir = "/tmp/ssmb-tmp-publish-b"
+  let store = Store::new(shot="\{dir}/latest.jpg", tmp_dir=dir)
+  @fs.mkdir(dir, permission=0o700, recursive=true) catch {
+    _ => ()
+  }
+  // 目标位置上先放一个目录：rename(文件 → 目录) 必然失败
+  @fs.mkdir(store.shot(), permission=0o700, recursive=true) catch {
+    _ => ()
+  }
+  let tmp = store.shot_tmp()
+  @fs.write_file(tmp, b"stale", create_mode=CreateOrTruncate) catch {
+    _ => ()
+  }
+  assert_false(store.publish_shot(tmp))
+  // 半截文件不能留在目录里
+  assert_false(@fs.exists(tmp) catch { _ => true })
+  // 原因要说「换名失败」，不能报成下一步的「读帧文件失败」
+  assert_true(store.err().contains("换名失败"))
+  assert_eq(store.fails(), 1)
+}
+
+///|
+/// 连续失败降级：断流、清原始帧、复位计数，一条都不能少。
+///
+/// 原来这条降级路只改 `src`：流还攥在手里（那条 screencast 会话一直被占着，
+/// `portal_bg` 过一会儿再申请还会各起一个助手），两帧原始像素（8MB 一个）
+/// 留在内存盘上没人删也没人读，`?w=` 请求还会拿故障前那帧去缩放。
+/// 收尾现在和看门狗那条路共用 `demote`。
+async test "降级：连续三次失败就断流并清掉原始帧" {
+  let dir = "/tmp/ssmb-tmp-demote-a"
+  @fs.mkdir(dir, permission=0o700, recursive=true) catch {
+    _ => ()
+  }
+  let store = Store::new(
+    shot="\{dir}/latest.jpg",
+    fake=Some("/nonexistent-frame-for-test.png"),
+    tmp_dir=dir,
+    pw=true,
+  )
+  // 摆出「推模式手里有两帧原始像素、看门狗还留着一次恢复机会」的局面
+  let cur = "\{dir}/raw-current.bgra"
+  let prev = "\{dir}/raw-prev.bgra"
+  @fs.write_file(cur, b"cur", create_mode=CreateOrTruncate) catch {
+    _ => ()
+  }
+  @fs.write_file(prev, b"prev", create_mode=CreateOrTruncate) catch {
+    _ => ()
+  }
+  store.pw_state.raw_frame = Some((cur, 1, 1))
+  store.pw_state.raw_prev = Some(prev)
+  store.dead_rounds = 1
+  assert_true(store.pw_raw() is Some(_))
+  // 前两次失败只是计数，来源不动
+  store.pw_failed("第一次")
+  store.pw_failed("第二次")
+  assert_true(store.push_source())
+  store.pw_failed("第三次")
+  // 降到拉模式，且在测试环境里必须降到自己，不能是真实 spectacle
+  assert_eq(store.source(), "fake")
+  assert_false(store.push_source())
+  // 原始帧的记录和文件都没了
+  assert_true(store.pw_raw() is None)
+  assert_false(@fs.exists(cur) catch { _ => true })
+  assert_false(@fs.exists(prev) catch { _ => true })
+  // 两套计数都复位：降级之后看门狗还有一次恢复机会，连续失败从头算
+  assert_eq(store.pw_state.fails, 0)
+  assert_eq(store.dead_rounds, 0)
+}
+
+///|
+/// 看门狗退回拉模式时也要清原始帧。
+///
+/// 不清的话，重连成功到下一次抓帧之间（默认 1.5 秒）`?w=` 请求会拿故障前
+/// 那帧去缩放，而 `/snapshot.jpg` 已经是新画面 —— 同一个 URL 的两个变体
+/// 差了一个时刻，看图的人只会以为自己的参数用错了。
+async test "退回拉模式：原始帧记录和文件一起清掉" {
+  let dir = "/tmp/ssmb-tmp-demote-b"
+  @fs.mkdir(dir, permission=0o700, recursive=true) catch {
+    _ => ()
+  }
+  let store = Store::new(
+    shot="\{dir}/latest.jpg",
+    fake=Some("/nonexistent-frame-for-test.png"),
+    tmp_dir=dir,
+    pw=true,
+  )
+  let cur = "\{dir}/raw-current.bgra"
+  let prev = "\{dir}/raw-prev.bgra"
+  @fs.write_file(cur, b"cur", create_mode=CreateOrTruncate) catch {
+    _ => ()
+  }
+  @fs.write_file(prev, b"prev", create_mode=CreateOrTruncate) catch {
+    _ => ()
+  }
+  store.pw_state.raw_frame = Some((cur, 1, 1))
+  store.pw_state.raw_prev = Some(prev)
+  let out = store.watchdog(30000L, 0L, fn() -> Int32? { None })
+  assert_true(out is FellBack)
+  assert_true(store.pw_raw() is None)
+  assert_false(@fs.exists(cur) catch { _ => true })
+  assert_false(@fs.exists(prev) catch { _ => true })
+}
+
+///|
+/// 并发 burst 只抓一次。
+///
+/// 限速判定原来在抢锁**之前**：一批请求全都看到「距上次抓帧够久了」，
+/// 于是全都排队进锁、各自抓一次，上限等于没有。线上就是「spectacle 一次
+/// 七百毫秒，期间来的请求每个都能过闸，锁里排一队，各自再抓一次」——
+/// 一串 curl 能把机器按住好几秒。
+///
+/// 这里的摆法照着那个局面来：先自己把采集锁占住，让八个请求全部跑到
+/// 「排队等锁」那一步（此时 `last_capture` 还是旧的，全都过得了闸），
+/// 再放锁。限速在锁内判的话，第一个抓完刷新 `last_capture`，剩下七个
+/// 必须被挡住 —— 采集次数是 1 而不是 8。
+///
+/// 抓帧必然失败（假帧文件不存在）是有意的：这样「合并」不能靠「抓到新帧
+/// 之后 fresh 命中」那条路，只能靠锁内限速。
+async test "并发 burst：八个请求只触发一次抓帧" {
+  let store = Store::new(
+    shot="/tmp/watchdog-test.jpg",
+    fake=Some("/nonexistent-frame-for-test.png"),
+  )
+  assert_eq(store.fails(), 0)
+  // 占住锁，装作「已经有一次采集在跑了」
+  store.lock.acquire()
+  @async.with_task_group() <| group => {
+    for i = 0; i < 8; i = i + 1 {
+      let _ = i
+      group.spawn_bg() <| async fn() { store.ensure_request(0L) }
+    }
+    // 让八个请求都跑到锁前面排好，再放锁
+    @async.sleep(20)
+    store.lock.release()
+  }
+  assert_eq(store.fails(), 1)
+  assert_eq(store.count(), 0)
 }

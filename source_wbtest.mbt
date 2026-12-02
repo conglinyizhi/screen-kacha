@@ -353,3 +353,75 @@ test "流状态时钟：宽限期前后判定跟着变" {
     is Stalled,
   )
 }
+
+///|
+/// 由拉变推的那一轮，两个窗口都要从这一刻重算。
+///
+/// 这是开机第一次连上 PipeWire 的那一幕：泵启动时来源还是拉模式，
+/// `stream_seq()` 恒返回 0，时钟基准于是落在「进程启动那一刻」；portal 可能
+/// 十几秒之后才把流连上。不重开窗口的话，第一轮算出的帧龄是「进程跑了多久」，
+/// 直接超过 5 秒阈值 → 判死 → 白等 10 秒恢复 → 掉回 spectacle。
+/// 表现出来就是「开机后第一次连上 PipeWire 必然退回慢路径」。
+test "泵时钟：由拉变推时两个窗口都重开，不把启动时长当帧龄" {
+  let clocks = PumpClocks::new(0L, 1000L)
+  // 拉模式一路跑到第 31 秒
+  let (age, since) = clocks.observe(false, 0L, false, 31000L)
+  assert_eq(age, 30000L)
+  assert_eq(since, 30000L)
+  // 流连上了：这一轮不能算成「30 秒没有新帧」
+  let (age2, since2) = clocks.observe(true, 0L, false, 31000L)
+  assert_eq(age2, 0L)
+  assert_eq(since2, 0L)
+  // 拿这个结果去判，必须还是「在流动」
+  assert_true(
+    judge_frame_flow(Pipewire, age2, PUSH_STALE_MS, 0, since2) is Flowing,
+  )
+}
+
+///|
+/// 进了推模式之后帧龄照常累积：重开窗口不能把看门狗弄瞎。
+test "泵时钟：进了推模式之后帧龄照常累积" {
+  let clocks = PumpClocks::new(0L, 1000L)
+  let (a0, _) = clocks.observe(true, 0L, false, 1000L)
+  assert_eq(a0, 0L)
+  // 六秒没来新帧（序号不变）：该判死了
+  let (a1, s1) = clocks.observe(true, 0L, false, 7000L)
+  assert_eq(a1, 6000L)
+  assert_eq(s1, 6000L)
+  assert_true(judge_frame_flow(Pipewire, a1, PUSH_STALE_MS, 0, s1) is Stalled)
+  // 新帧到了（序号变了）：帧龄归零
+  let (a2, _) = clocks.observe(true, 9L, true, 7100L)
+  assert_eq(a2, 0L)
+}
+
+///|
+/// 退回拉模式之后再连上推模式，还是得重开窗口。
+///
+/// `push` 这个字段必须每轮都跟着来源刷新，只在推模式分支里更新的话，
+/// 退回拉模式之后再连上就认不出「刚变过来」，又回到误判死那条路上。
+test "泵时钟：退回拉模式再连上，两个窗口还是重开" {
+  let clocks = PumpClocks::new(0L, 1000L)
+  // 先正常推模式跑两轮
+  let _ = clocks.observe(true, 5L, true, 2000L)
+  let _ = clocks.observe(true, 5L, true, 3000L)
+  // 被判死、退回拉模式，跑了二十秒
+  let _ = clocks.observe(false, 0L, false, 23000L)
+  // 重新连上推模式：帧龄和宽限都必须从头算
+  let (age, since) = clocks.observe(true, 0L, false, 23000L)
+  assert_eq(age, 0L)
+  assert_eq(since, 0L)
+}
+
+///|
+/// 重连成功之后 `reset` 把两个窗口一起重开（看门狗的 Recovered 分支走这条）。
+test "泵时钟：reset 之后两个窗口都从头算" {
+  let clocks = PumpClocks::new(0L, 1000L)
+  let _ = clocks.observe(true, 0L, false, 1000L)
+  let (age, since) = clocks.observe(true, 0L, false, 9000L)
+  assert_eq(age, 8000L)
+  assert_eq(since, 8000L)
+  clocks.reset(9000L)
+  let (age2, since2) = clocks.observe(true, 0L, true, 9000L)
+  assert_eq(age2, 0L)
+  assert_eq(since2, 0L)
+}

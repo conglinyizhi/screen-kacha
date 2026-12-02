@@ -227,3 +227,63 @@ pub fn StreamClock::observe(
 pub fn StreamClock::reset(self : StreamClock, now_ms : Int64) -> Unit {
   self.since_ms = now_ms
 }
+
+///|
+/// 泵里的两个时钟，绑在一起。
+///
+/// 绑的理由是「由拉变推」那一刻必须两个一起重开 —— 只重开一个，另一个还是
+/// 从泵启动或者上一轮推模式算起，判定照样误判死。
+///
+/// 这个误判是真实存在的：泵启动时来源是拉模式，`stream_seq()` 恒返回 0，
+/// 时钟基准就是「进程启动那一刻」；portal 可能十几秒之后才把流连上，
+/// 第一轮 observe 算出来的帧龄是「进程跑了多久」，直接超过 5 秒阈值 →
+/// 判死 → 白等 10 秒恢复 → 掉回 spectacle。表现是开机后第一次连上
+/// PipeWire 必然退回慢路径。
+pub struct PumpClocks {
+  mut frame : StreamClock
+  state : StreamStateClock
+  /// 上一轮是不是推模式。由拉变推的那一轮靠它认出来。
+  mut push : Bool
+}
+
+///|
+/// 起步：两个窗口都从这一刻算。
+pub fn PumpClocks::new(seq : Int64, now_ms : Int64) -> PumpClocks {
+  {
+    frame: StreamClock::new(seq, now_ms),
+    state: StreamStateClock::new(now_ms),
+    push: false,
+  }
+}
+
+///|
+/// 喂一轮，返回 (帧龄, 距上一次确认 streaming 的毫秒数)。
+///
+/// 每一轮都要喂，拉模式那几轮也不能省：`push` 这个字段要跟着来源走，
+/// 拉模式期间不更新的话，退回拉模式之后再连上推模式就认不出「刚变过来」，
+/// 又回到误判死那条路上。
+pub fn PumpClocks::observe(
+  self : PumpClocks,
+  push : Bool,
+  seq : Int64,
+  streaming : Bool,
+  now_ms : Int64,
+) -> (Int64, Int64) {
+  if push && !self.push {
+    // 由拉变推：把当前序号当成「这一刻刚有过帧」，两个窗口都从这一刻重算。
+    // 新连上的流还在协商，本来就不会立刻出帧，先给满一个阈值窗口。
+    self.frame = StreamClock::new(seq, now_ms)
+    self.state.reset(now_ms)
+    self.push = true
+    return (0L, 0L)
+  }
+  self.push = push
+  (self.frame.observe(seq, now_ms), self.state.observe(streaming, now_ms))
+}
+
+///|
+/// 重连成功之后重开两个窗口：新流还要协商。
+pub fn PumpClocks::reset(self : PumpClocks, now_ms : Int64) -> Unit {
+  self.frame.reset(now_ms)
+  self.state.reset(now_ms)
+}
