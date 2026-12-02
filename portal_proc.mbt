@@ -75,8 +75,14 @@ pub async fn acquire_portal_node(dir : String, force~ : Bool = false) -> Int32? 
   // 每次都直接返回那个死 id，② 和 ③ 永远不会执行 ——
   // 没有任何自愈路径，只能人工删文件或重启服务。
   let cached = parse_node_id(read_bytes_or_empty(out))
+  // 助手活着没有，后面两处都要用，问一次就够
+  let helper_alive = portal_helper_alive()
+  // 缓存里的 node 是我们自己拉起的助手写下的，而那个助手跟着服务一起被
+  // systemd 收掉了（它在服务的 cgroup 里）。这种情况下一味等它重写文件是
+  // 白等 —— 那个进程已经不存在，没人会去写。判据就是「有缓存但助手没了」。
+  let orphaned = cached > 0 && !helper_alive
   if !force && cached > 0 {
-    if portal_helper_alive() {
+    if helper_alive {
       return Some(cached)
     }
     // 助手没了，缓存作废：删掉再走下面的重新拉起流程
@@ -92,7 +98,23 @@ pub async fn acquire_portal_node(dir : String, force~ : Bool = false) -> Int32? 
   let stamp = if force { mtime_ns(out) } else { -1L }
 
   // ② 等 autostart 助手写它（它开机比服务稍晚，重连时也会重写）
-  for k = 0; k < 60; k = k + 1 {
+  //
+  // 什么时候值得等：
+  //   - 有助手活着（它可能正在建会话，下一秒就写出来）
+  //   - 冷启动、还没有 node 文件（autostart 可能在我们之后一两秒才起来）
+  //
+  // 什么时候不值得等：`orphaned` —— 缓存是跟着我们一起死掉的助手写的，
+  // 现在没人在跑，等满 30 秒也等不到。原来这里不分青红皂白等满 60 轮，
+  // 于是每次 `systemctl restart` 都要空转 30 秒才去拉新助手（实测
+  // 30.8 秒才切回 pipewire，其中 30 秒全耗在这一段）。
+  let grace_rounds = if orphaned {
+    0
+  } else if helper_alive {
+    60
+  } else {
+    6 // 冷启动：给 autostart 三秒，别和它抢着各拉一个
+  }
+  for k = 0; k < grace_rounds; k = k + 1 {
     @async.sleep(500)
     let id = parse_node_id(read_bytes_or_empty(out))
     if id > 0 && (!force || id != cached || rewritten_since(out, stamp)) {
