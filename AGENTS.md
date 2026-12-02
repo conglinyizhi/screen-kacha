@@ -93,6 +93,20 @@ Operation not permitted` 然后**什么都不做就返回**。看起来只是日
 `pw_loop_check` 也认持锁的调用方，所以「锁住」等于「在 loop 线程里」。`pw_shim.c`
 里允许裸调 `pw_*` 的位置只有两处：回调和锁内。
 
+**`pw_buffer` 的寿命归 PipeWire，流一死就立刻作废。**
+我们手里 `held` 那个 `pw_buffer` 只在流活着的时候有效：node 消失或者流报错，
+PipeWire 那头就把 buffer 池收了，指针当场变野。这时候再
+`pw_stream_queue_buffer` 就是往已释放内存里写 —— 崩在 libpipewire 里，
+栈上只有 `pw_stream_queue_buffer` 和调用方，看着完全不像我们的问题。
+
+真机上崩过两次，触发条件是 portal 会话被重建（点「重新授权屏幕共享」、
+或者助手进程被杀）：流死 → 取帧那几个入口和 `stop()` 里的归还动作都去碰
+一个已经不属于我们的 buffer。判据是 `frame_age_ms` 长时间不涨，紧接着
+`fall_back` 那条路上 SIGSEGV。
+
+现在两道闸：`on_state_changed` 收到 `ERROR` / `UNCONNECTED` 就把 `held`
+置空，销毁路径干脆不还 buffer（`pw_stream_destroy` 会连同池一起回收）。
+
 **光标合成在 C 里，尺寸从 PNG 头里读。** 两套素材（无尾巴 / 带尾巴）尺寸不同，
 但代码里不写死宽高，换素材不用改常量。合成走 `moonimage` 的 `cursor_overlay`。
 

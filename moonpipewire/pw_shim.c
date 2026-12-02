@@ -147,6 +147,13 @@ static void on_state_changed(void *userdata, enum pw_stream_state old,
     // 状态本身要留下来：查询侧在另一个线程，跟其它字段一样走锁
     pthread_mutex_lock(&s->lock);
     s->state = (int)state;
+    /* 流报错或者被断开时，node 那头已经把 buffer 池收了，我们手里这个
+     * pw_buffer 随即变成野指针。必须当场丢掉：读帧的几个入口（latest /
+     * save_raw / 宽高查询）都会解引用它，销毁路径还会把它还给 PipeWire。
+     * 这一步不能等 stop()：从流死到看门狗决定退回，中间有好几秒。 */
+    if (state == PW_STREAM_STATE_ERROR || state == PW_STREAM_STATE_UNCONNECTED) {
+        s->held = NULL;
+    }
     pthread_mutex_unlock(&s->lock);
     if (error != NULL) {
         snprintf(s->err, sizeof(s->err), "%s: %s", pw_stream_state_as_string(state), error);
@@ -181,12 +188,16 @@ static FILE *open_private(const char *path) {
  * pw_thread_loop 的锁时调用：queue_buffer / disconnect / destroy 全要求
  * loop 上下文，裸调就是这次两三行 wrong context 的来源。
  *
- * held 是调用方从自家锁里摘下来的「还没还回去的那个 buffer」：归还它
- * 同样得在 loop 上下文里做，所以一并收在这里。 */
+ * 不把 held 还回去。还 buffer 只在流还活着的时候有意义：这条路径上
+ * stream 马上就要 destroy，它自己的 buffer 池跟着一起收，我们再 queue
+ * 一次纯属多余。而「多余」在流已经死掉的情况下是致命的 —— node 那头早
+ * 把池收了，held 指向的内存已经释放，pw_stream_queue_buffer 一进去就
+ * SEGV（17:53 那次转储就是这个：portal 会话被重建，held 悬空，
+ * fall_back 里的 disconnect 把野指针还了回去）。
+ *
+ * 保留参数只是为了说明调用方摘下来的是什么，实际不使用。 */
 static void destroy_objects_locked(struct pw_buffer *held) {
-    if (held != NULL && g.stream != NULL) {
-        pw_stream_queue_buffer(g.stream, held);
-    }
+    (void)held;
     if (g.stream != NULL) {
         pw_stream_disconnect(g.stream);
         pw_stream_destroy(g.stream);
