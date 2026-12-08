@@ -218,6 +218,9 @@ async fn self_info() -> ProcInfo? {
 /// 目前只打日志）。扫不到 `/proc` 这类环境问题一律按「没有」处理 ——
 /// 这是自检，不能因为它自己失败就挡住启动。
 pub async fn warn_duplicate_instances() -> Array[Int32] {
+  if !@util.is_linux() {
+    return []
+  }
   let me = match self_info() {
     Some(p) => p
     None => return []

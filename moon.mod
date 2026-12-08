@@ -38,4 +38,7 @@ import {
   "moonbitlang/async@0.22.10",
   "conglinyizhi/moondbus@0.1.6",
   "conglinyizhi/moonsni@0.1.5",
+  "justjavac/screenshots@0.1.2",
+  "justjavac/tray@0.1.10",
+  "justjavac/dialog@0.1.4",
 }

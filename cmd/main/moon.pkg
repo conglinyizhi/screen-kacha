@@ -14,5 +14,4 @@ pkgtype(kind: "executable")
 
 options(
   "allow-experimental-packages": true,
-  link: { "native": { "cc-link-flags": "-lpipewire-0.3 -ljpeg -lwebp -lpng" } },
 )

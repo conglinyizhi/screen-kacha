@@ -6,6 +6,7 @@ import {
   "conglinyizhi/screen-kacha/moonutil" @util,
   "conglinyizhi/screen-kacha/moonpipewire" @pipewire,
   "conglinyizhi/screen-kacha/moonimage" @image,
+  "justjavac/screenshots",
   "moonbitlang/async",
   "moonbitlang/async/fs",
   "moonbitlang/async/process",
@@ -22,5 +23,4 @@ options(
   // MCP SDK 用的是工具链内建的 core/async，要显式开启实验性包
   "allow-experimental-packages": true,
   "native-stub": [ "pid_stub.c" ],
-  link: { "native": { "cc-link-flags": "-lpipewire-0.3 -ljpeg -lwebp -lpng" } },
 )

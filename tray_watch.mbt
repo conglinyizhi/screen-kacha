@@ -284,6 +284,9 @@ fn write_tray_miss(n : Int32) -> Unit {
 ///|
 /// 这一轮算不算高压力。读不到就按「不高」处理。
 async fn read_pressure_high() -> Bool {
+  if !@util.is_linux() {
+    return false
+  }
   let cpu = match read_file_or_none("/proc/pressure/cpu") {
     Some(b) => parse_psi_some_avg10(@utf8.decode_lossy(b))
     None => None
@@ -375,6 +378,10 @@ async fn remove_tray_files() -> Unit {
 /// 每一步失败都只记不抛：监督循环不能因为某一步失败就整个停掉，
 /// 那等于下一次崩溃又没人管。
 pub async fn cleanup_tray(owner : @util.TrayOwner) -> Unit {
+  if !@util.is_linux() {
+    remove_tray_files()
+    return
+  }
   // ① 先看那个 pid 还在不在。
   //
   // 不在了是最常见的（崩溃、被 kill -9）。还在也不正常 —— 心跳停了 3 轮，

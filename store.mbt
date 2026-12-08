@@ -294,13 +294,59 @@ async fn Store::capture_fake(self : Store, t0 : Int64) -> Unit {
 }
 
 ///|
-/// 拉模式的主路径：拉一次 spectacle。
+/// 跨平台拉模式兜底：在非 Linux 上直接调 `justjavac/screenshots` 抓全屏 PNG，
+/// 再用 `moonimage` 转成标准 JPEG 放到 `self.shot`。
+async fn Store::capture_native_screenshots(self : Store, t0 : Int64) -> Unit {
+  if self.fake is Some(_) {
+    self.capture_fake(t0)
+    return
+  }
+  let png_tmp = "\{self.tmp_dir}/cap-\{current_pid()}.png"
+  let ok = @screenshots.capture_to_file(@screenshots.AllDisplays, png_tmp)
+  if !ok {
+    remove_quietly(png_tmp)
+    self.record_fail(
+      "系统截图 API 调用失败（请确认桌面会话与屏幕录制权限）",
+    )
+    return
+  }
+  let jpg_tmp = self.shot_tmp()
+  if !@image.jpeg_to_file(png_tmp, 0, JPEG_QUALITY, false, jpg_tmp) {
+    remove_quietly(png_tmp)
+    remove_quietly(jpg_tmp)
+    self.record_fail("系统截图 PNG 转码 JPEG 失败")
+    return
+  }
+  remove_quietly(png_tmp)
+  if !self.publish_shot(jpg_tmp) {
+    return
+  }
+  let data = try {
+    let file = @fs.open(self.shot, mode=ReadOnly)
+    let bytes = file.read_all().binary()
+    file.close()
+    bytes
+  } catch {
+    err => {
+      self.record_fail("读帧文件失败: \{err}")
+      return
+    }
+  }
+  self.record_ok(data, @async.now() - t0)
+}
+
+///|
+/// 拉模式的主路径：Linux 走 spectacle，非 Linux 走系统原生截图 API。
 async fn Store::capture_spectacle(self : Store, t0 : Int64) -> Unit {
   // 手里有假帧源却走到真实抓屏，只可能是来源被手工改错了。
   // 宁可用假帧，也不要在这时拉起 spectacle：没有 DISPLAY 的环境里
   // 它的 Qt 初始化会直接 abort，留一个核心转储。
   if self.fake is Some(_) {
     self.capture_fake(t0)
+    return
+  }
+  if !@util.is_linux() {
+    self.capture_native_screenshots(t0)
     return
   }
   if !wayland_ready(self.wl_dir) {

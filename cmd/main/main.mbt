@@ -174,10 +174,15 @@ async fn idle_loop(store : @store.Store, seconds : Int32) -> Unit {
 
 ///|
 fn default_shm(instance : String) -> String {
-  if instance == "default" {
-    "/tmp/screen-kacha"
+  let base = if @util.is_windows() {
+    @util.runtime_paths().app_runtime_dir
   } else {
-    "/tmp/screen-kacha-\{instance}"
+    "/tmp/screen-kacha"
+  }
+  if instance == "default" {
+    base
+  } else {
+    "\{base}-\{instance}"
   }
 }
 
@@ -478,7 +483,10 @@ async fn main {
     }
   }
   @async.with_task_group() <| group => {
-    if pw_node <= 0 && source != "spectacle" && fake_source is None {
+    if @util.is_linux() &&
+      pw_node <= 0 &&
+      source != "spectacle" &&
+      fake_source is None {
       // 服务先跑起来，portal 在后台拿屏幕流；拿不到就一直按 spectacle 服务
       // 假帧源不碰 portal：有固定图可用，没必要去抢真实屏幕，
       // 否则每跑一次冒烟都会弹一次「屏幕共享权限请求」。

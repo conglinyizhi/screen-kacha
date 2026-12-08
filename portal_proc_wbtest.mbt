@@ -60,6 +60,9 @@ async test "portal: 重写过才算新的 node" {
 /// 而它以为写完了不会再来一次 —— 于是恢复白等一场。这里让「助手」在
 /// 300ms 后重写一遍（同号，只能靠 mtime 认出来），同时检查那一刻文件还在。
 async test "portal: force 跳过缓存，也不删掉 node 文件" {
+  if @util.is_windows() {
+    return
+  }
   let dir = "/tmp/ssmb-portal-force"
   wipe(dir)
   @fs.mkdir(dir, permission=0o700, recursive=true) catch {
