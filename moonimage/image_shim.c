@@ -448,6 +448,7 @@ static void jpeg_quiet(j_common_ptr cinfo) { (void)cinfo; }
 
 static int encode_bgra(const uint8_t *bgra, int w, int h, int dst_w,
                        int quality, int webp, const char *out_path) {
+  if (img_load() != 0) return 7;
   if (w <= 0 || h <= 0 || quality < 1 || quality > 100) return 1;
 
   int dw = (dst_w <= 0 || dst_w > w) ? w : dst_w;
