@@ -13,35 +13,166 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-
 #include <errno.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <direct.h>
+#else
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <jpeglib.h>
 #include <png.h>
 #include <setjmp.h>
 #include <webp/encode.h>
 
-/* 一张 PNG 允许展开成多少像素。
- *
- * 2^28 = 268435456。8K（7680×4320）才 3300 万像素，还有 8 倍余量；
- * 而 2^28 × 4 字节正好是 1 GiB，留在 int 能表示的范围内 ——
- * 这样下面的 (uint64_t)w * h 和调用方 `pw * ph` 都不会溢出。 */
 #define MOONIMAGE_MAX_PX ((uint64_t)1 << 28)
 
-/* 建一个只有本用户能读的输出文件。
- *
- * 直接用 fopen(path,"wb") 会用 0666 & ~umask，常态就是 0644：同一台机器上
- * 别的用户能读到刚落盘的截图。而且 fopen 会跟随符号链接，本地用户可以在
- * 已知路径上预置一个链接，把写入引到他想要的任意文件。
- *
- * 这里做三件事：把父目录建成 0700、用 O_NOFOLLOW 拒绝符号链接、文件 0600。
- * 目录建好之后，别的用户既进不来也没法在里面放东西，路径可预测就不再是问题。
- */
+static struct {
+  int loaded;
+  struct jpeg_error_mgr *(*jpeg_std_error)(struct jpeg_error_mgr *);
+  void (*jpeg_CreateCompress)(j_compress_ptr, int, size_t);
+  void (*jpeg_stdio_dest)(j_compress_ptr, FILE *);
+  void (*jpeg_set_defaults)(j_compress_ptr);
+  void (*jpeg_set_quality)(j_compress_ptr, int, boolean);
+  void (*jpeg_start_compress)(j_compress_ptr, boolean);
+  JDIMENSION (*jpeg_write_scanlines)(j_compress_ptr, JSAMPARRAY, JDIMENSION);
+  void (*jpeg_finish_compress)(j_compress_ptr);
+  void (*jpeg_destroy_compress)(j_compress_ptr);
+  void (*jpeg_CreateDecompress)(j_decompress_ptr, int, size_t);
+  void (*jpeg_stdio_src)(j_decompress_ptr, FILE *);
+  int (*jpeg_read_header)(j_decompress_ptr, boolean);
+  boolean (*jpeg_start_decompress)(j_decompress_ptr);
+  JDIMENSION (*jpeg_read_scanlines)(j_decompress_ptr, JSAMPARRAY, JDIMENSION);
+  boolean (*jpeg_finish_decompress)(j_decompress_ptr);
+  void (*jpeg_destroy_decompress)(j_decompress_ptr);
+  png_structp (*png_create_read_struct)(png_const_charp, png_voidp, png_error_ptr, png_error_ptr);
+  png_infop (*png_create_info_struct)(png_const_structrp);
+  void (*png_destroy_read_struct)(png_structpp, png_infopp, png_infopp);
+  void (*png_init_io)(png_structrp, png_FILE_p);
+  void (*png_read_info)(png_structrp, png_infop);
+  png_uint_32 (*png_get_IHDR)(png_const_structrp, png_const_infop, png_uint_32 *, png_uint_32 *, int *, int *, int *, int *, int *);
+  void (*png_set_strip_16)(png_structrp);
+  void (*png_set_expand)(png_structrp);
+  void (*png_set_gray_to_rgb)(png_structrp);
+  void (*png_set_add_alpha)(png_structrp, png_uint_32, int);
+  void (*png_read_update_info)(png_structrp, png_infop);
+  size_t (*png_get_rowbytes)(png_const_structrp, png_const_infop);
+  void (*png_read_image)(png_structrp, png_bytepp);
+  void (*png_read_end)(png_structrp, png_infop);
+  jmp_buf *(*png_set_longjmp_fn)(png_structrp, png_longjmp_ptr, size_t);
+  size_t (*WebPEncodeRGB)(const uint8_t *, int, int, int, float, uint8_t **);
+  void (*WebPFree)(void *);
+} img_fn;
+
+static void *img_open_any(const char *const *names) {
+  for (int i = 0; names[i] != NULL; i++) {
+#ifdef _WIN32
+    HMODULE h = LoadLibraryA(names[i]);
+    if (h != NULL) return (void *)h;
+#else
+    void *h = dlopen(names[i], RTLD_LAZY);
+    if (h != NULL) return h;
+#endif
+  }
+  return NULL;
+}
+
+static void *img_sym(void *h, const char *name) {
+#ifdef _WIN32
+  return (void *)GetProcAddress((HMODULE)h, name);
+#else
+  return dlsym(h, name);
+#endif
+}
+
+static int img_load(void) {
+  if (img_fn.loaded > 0) return 0;
+  if (img_fn.loaded < 0) return -1;
+#ifdef _WIN32
+  static const char *const jpeg_names[] = { "jpeg62.dll", "jpeg.dll", "libjpeg.dll", NULL };
+  static const char *const png_names[]  = { "libpng16.dll", "libpng.dll", NULL };
+  static const char *const webp_names[] = { "libwebp.dll", "webp.dll", NULL };
+#elif defined(__APPLE__)
+  static const char *const jpeg_names[] = { "libjpeg.dylib", "/opt/homebrew/lib/libjpeg.dylib", "/usr/local/lib/libjpeg.dylib", NULL };
+  static const char *const png_names[]  = { "libpng.dylib", "libpng16.dylib", "/opt/homebrew/lib/libpng.dylib", "/usr/local/lib/libpng.dylib", NULL };
+  static const char *const webp_names[] = { "libwebp.dylib", "/opt/homebrew/lib/libwebp.dylib", "/usr/local/lib/libwebp.dylib", NULL };
+#else
+  static const char *const jpeg_names[] = { "libjpeg.so.8", "libjpeg.so.62", "libjpeg.so", NULL };
+  static const char *const png_names[]  = { "libpng16.so.16", "libpng16.so", "libpng.so", NULL };
+  static const char *const webp_names[] = { "libwebp.so.7", "libwebp.so.6", "libwebp.so", NULL };
+#endif
+  void *hj = img_open_any(jpeg_names);
+  void *hp = img_open_any(png_names);
+  void *hw = img_open_any(webp_names);
+  if (!hj || !hp || !hw) {
+    img_fn.loaded = -1;
+    return -1;
+  }
+#define IMG_SYM(h, field) do { \
+  void *p = img_sym((h), #field); \
+  if (!p) { img_fn.loaded = -1; return -1; } \
+  *(void **)(&img_fn.field) = p; \
+} while (0)
+  IMG_SYM(hj, jpeg_std_error);
+  IMG_SYM(hj, jpeg_CreateCompress);
+  IMG_SYM(hj, jpeg_stdio_dest);
+  IMG_SYM(hj, jpeg_set_defaults);
+  IMG_SYM(hj, jpeg_set_quality);
+  IMG_SYM(hj, jpeg_start_compress);
+  IMG_SYM(hj, jpeg_write_scanlines);
+  IMG_SYM(hj, jpeg_finish_compress);
+  IMG_SYM(hj, jpeg_destroy_compress);
+  IMG_SYM(hj, jpeg_CreateDecompress);
+  IMG_SYM(hj, jpeg_stdio_src);
+  IMG_SYM(hj, jpeg_read_header);
+  IMG_SYM(hj, jpeg_start_decompress);
+  IMG_SYM(hj, jpeg_read_scanlines);
+  IMG_SYM(hj, jpeg_finish_decompress);
+  IMG_SYM(hj, jpeg_destroy_decompress);
+  IMG_SYM(hp, png_create_read_struct);
+  IMG_SYM(hp, png_create_info_struct);
+  IMG_SYM(hp, png_destroy_read_struct);
+  IMG_SYM(hp, png_init_io);
+  IMG_SYM(hp, png_read_info);
+  IMG_SYM(hp, png_get_IHDR);
+  IMG_SYM(hp, png_set_strip_16);
+  IMG_SYM(hp, png_set_expand);
+  IMG_SYM(hp, png_set_gray_to_rgb);
+  IMG_SYM(hp, png_set_add_alpha);
+  IMG_SYM(hp, png_read_update_info);
+  IMG_SYM(hp, png_get_rowbytes);
+  IMG_SYM(hp, png_read_image);
+  IMG_SYM(hp, png_read_end);
+  IMG_SYM(hp, png_set_longjmp_fn);
+  IMG_SYM(hw, WebPEncodeRGB);
+  IMG_SYM(hw, WebPFree);
+#undef IMG_SYM
+  img_fn.loaded = 1;
+  return 0;
+}
+
 static FILE *create_private(const char *path) {
   if (path == NULL || *path == '\0') return NULL;
+#ifdef _WIN32
+  char dir[4096];
+  size_t n = strlen(path);
+  if (n >= sizeof(dir)) return NULL;
+  memcpy(dir, path, n + 1);
+  for (size_t i = n; i > 0; i--) {
+    if (dir[i - 1] == '/' || dir[i - 1] == '\\') {
+      dir[i - 1] = '\0';
+      if (dir[0] != '\0') _mkdir(dir);
+      break;
+    }
+  }
+  return fopen(path, "wb");
+#else
   char dir[4096];
   size_t n = strlen(path);
   if (n >= sizeof(dir)) return NULL;
@@ -50,7 +181,6 @@ static FILE *create_private(const char *path) {
   if (slash != NULL) {
     *slash = '\0';
     if (dir[0] != '\0') {
-      /* 已存在时 mkdir 返回 EEXIST，不动内容 */
       if (mkdir(dir, 0700) == 0) {
         chmod(dir, 0700);
       }
@@ -58,9 +188,6 @@ static FILE *create_private(const char *path) {
   }
   int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
   if (fd < 0) return NULL;
-  /* open 的 mode 只对新建的文件生效，路径上已经有旧文件（老版本按 0644 建的）
-   * 就保持原权限。主动收一次，免得升级之后旧文件继续对别人可读。
-   * 只对普通文件动手：写 /dev/full 这类设备时不该去改别人的权限。 */
   struct stat st;
   if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
     fchmod(fd, 0600);
@@ -71,6 +198,7 @@ static FILE *create_private(const char *path) {
     return NULL;
   }
   return f;
+#endif
 }
 
 /* 读整个文件到堆上。调用方负责 free。失败返回 NULL。 */
@@ -332,23 +460,23 @@ static int encode_bgra(const uint8_t *bgra, int w, int h, int dst_w,
 
   if (webp) {
     uint8_t *out = NULL;
-    size_t out_len = WebPEncodeRGB(rgb, dw, dh, dw * 3, (float)quality, &out);
+    size_t out_len = img_fn.WebPEncodeRGB(rgb, dw, dh, dw * 3, (float)quality, &out);
     free(rgb);
     if (out_len == 0 || out == NULL) return 5;
     FILE *fp = create_private(out_path);
     if (fp == NULL) {
-      WebPFree(out);
+      img_fn.WebPFree(out);
       return 4;
     }
     size_t written = fwrite(out, 1, out_len, fp);
     fclose(fp);
-    WebPFree(out);
+    img_fn.WebPFree(out);
     return written == out_len ? 0 : 6;
   }
 
   struct jpeg_compress_struct cinfo;
   jpeg_jmp jerr;
-  cinfo.err = jpeg_std_error(&jerr.pub);
+  cinfo.err = img_fn.jpeg_std_error(&jerr.pub);
   /* 编码这一侧同样不能用默认的 error_exit。
    *
    * 写盘失败（磁盘满、/dev/full、配额打满）时 libjpeg 会调 error_exit，
@@ -368,34 +496,34 @@ static int encode_bgra(const uint8_t *bgra, int w, int h, int dst_w,
   if (setjmp(jerr.jb)) {
     failed = 1;
   } else {
-    jpeg_create_compress(&cinfo);
+    img_fn.jpeg_CreateCompress(&cinfo, JPEG_LIB_VERSION, (size_t)sizeof(struct jpeg_compress_struct));
     created = 1;
     fp = create_private(out_path);
     if (fp == NULL) {
-      jpeg_destroy_compress(&cinfo);
+      img_fn.jpeg_destroy_compress(&cinfo);
       free(rgb);
       return 4;
     }
-    jpeg_stdio_dest(&cinfo, fp);
+    img_fn.jpeg_stdio_dest(&cinfo, fp);
     cinfo.image_width = (JDIMENSION)dw;
     cinfo.image_height = (JDIMENSION)dh;
     cinfo.input_components = 3;
     cinfo.in_color_space = JCS_RGB;
-    jpeg_set_defaults(&cinfo);
-    jpeg_set_quality(&cinfo, quality, TRUE);
+    img_fn.jpeg_set_defaults(&cinfo);
+    img_fn.jpeg_set_quality(&cinfo, quality, TRUE);
     /* 打开 Huffman 优化：体积能小 5% 左右，代价是编码稍慢 */
     cinfo.optimize_coding = TRUE;
-    jpeg_start_compress(&cinfo, TRUE);
+    img_fn.jpeg_start_compress(&cinfo, TRUE);
 
     while (cinfo.next_scanline < cinfo.image_height) {
       JSAMPROW row = rgb + (size_t)cinfo.next_scanline * dw * 3;
-      jpeg_write_scanlines(&cinfo, &row, 1);
+      img_fn.jpeg_write_scanlines(&cinfo, &row, 1);
     }
 
-    jpeg_finish_compress(&cinfo);
+    img_fn.jpeg_finish_compress(&cinfo);
   }
   if (fp != NULL) fclose(fp);
-  if (created) jpeg_destroy_compress(&cinfo);
+  if (created) img_fn.jpeg_destroy_compress(&cinfo);
   free(rgb);
   return failed ? 7 : 0;
 }
@@ -450,6 +578,7 @@ int32_t moonbit_image_bgra_to_webp(const char *bgra_path, int32_t w, int32_t h,
 
 /* JPEG 文件 → BGRA。返回 malloc 的缓冲；失败返回 NULL。 */
 static uint8_t *decode_jpeg_bgra(const char *path, int *out_w, int *out_h) {
+  if (img_load() != 0) return NULL;
   FILE *fp = fopen(path, "rb");
   if (fp == NULL) return NULL;
 
@@ -466,29 +595,29 @@ static uint8_t *decode_jpeg_bgra(const char *path, int *out_w, int *out_h) {
    * （比如分配内存失败），那时 cinfo 还是没初始化的栈内容，不能 destroy。 */
   volatile int created = 0;
 
-  cinfo.err = jpeg_std_error(&jerr.pub);
+  cinfo.err = img_fn.jpeg_std_error(&jerr.pub);
   jerr.pub.error_exit = jpeg_fail;
   jerr.pub.output_message = jpeg_quiet;
 
   if (setjmp(jerr.jb)) {
-    if (created) jpeg_destroy_decompress(&cinfo);
+    if (created) img_fn.jpeg_destroy_decompress(&cinfo);
     free(bgra);
     free(row);
     fclose(fp);
     return NULL;
   }
 
-  jpeg_create_decompress(&cinfo);
+  img_fn.jpeg_CreateDecompress(&cinfo, JPEG_LIB_VERSION, (size_t)sizeof(struct jpeg_decompress_struct));
   created = 1;
-  jpeg_stdio_src(&cinfo, fp);
-  jpeg_read_header(&cinfo, TRUE);
+  img_fn.jpeg_stdio_src(&cinfo, fp);
+  img_fn.jpeg_read_header(&cinfo, TRUE);
   cinfo.out_color_space = JCS_RGB;
-  jpeg_start_decompress(&cinfo);
+  img_fn.jpeg_start_decompress(&cinfo);
 
   int w = (int)cinfo.output_width;
   int h = (int)cinfo.output_height;
   if (w <= 0 || h <= 0) {
-    jpeg_destroy_decompress(&cinfo);
+    img_fn.jpeg_destroy_decompress(&cinfo);
     fclose(fp);
     return NULL;
   }
@@ -496,7 +625,7 @@ static uint8_t *decode_jpeg_bgra(const char *path, int *out_w, int *out_h) {
   bgra = (uint8_t *)malloc((size_t)w * h * 4);
   row = (uint8_t *)malloc((size_t)w * 3);
   if (bgra == NULL || row == NULL) {
-    jpeg_destroy_decompress(&cinfo);
+    img_fn.jpeg_destroy_decompress(&cinfo);
     free(bgra);
     free(row);
     fclose(fp);
@@ -506,7 +635,7 @@ static uint8_t *decode_jpeg_bgra(const char *path, int *out_w, int *out_h) {
   while (cinfo.output_scanline < cinfo.image_height) {
     int y = (int)cinfo.output_scanline;
     JSAMPROW r = row;
-    jpeg_read_scanlines(&cinfo, &r, 1);
+    img_fn.jpeg_read_scanlines(&cinfo, &r, 1);
     uint8_t *d = bgra + (size_t)y * w * 4;
     for (int x = 0; x < w; x++) {
       d[x * 4 + 0] = row[x * 3 + 2]; /* B */
@@ -516,8 +645,8 @@ static uint8_t *decode_jpeg_bgra(const char *path, int *out_w, int *out_h) {
     }
   }
 
-  jpeg_finish_decompress(&cinfo);
-  jpeg_destroy_decompress(&cinfo);
+  img_fn.jpeg_finish_decompress(&cinfo);
+  img_fn.jpeg_destroy_decompress(&cinfo);
   fclose(fp);
   free(row);
   *out_w = w;
@@ -532,18 +661,19 @@ static uint8_t *decode_jpeg_bgra(const char *path, int *out_w, int *out_h) {
  * 也关不掉。完整接口只要不调用 png_set_gamma，值就和文件里写的一致。
  */
 static uint8_t *decode_png_rgba(const char *path, int *out_w, int *out_h) {
+  if (img_load() != 0) return NULL;
   FILE *fp = fopen(path, "rb");
   if (fp == NULL) return NULL;
 
-  png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL,
+  png_structp png = img_fn.png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL,
                                            NULL);
   if (png == NULL) {
     fclose(fp);
     return NULL;
   }
-  png_infop info = png_create_info_struct(png);
+  png_infop info = img_fn.png_create_info_struct(png);
   if (info == NULL) {
-    png_destroy_read_struct(&png, NULL, NULL);
+    img_fn.png_destroy_read_struct(&png, NULL, NULL);
     fclose(fp);
     return NULL;
   }
@@ -552,22 +682,22 @@ static uint8_t *decode_png_rgba(const char *path, int *out_w, int *out_h) {
    * 否则 longjmp 回来拿去 free 的是不确定值。 */
   uint8_t * volatile buf = NULL;
   png_bytep * volatile rows = NULL;
-  if (setjmp(png_jmpbuf(png))) {
-    png_destroy_read_struct(&png, &info, NULL);
+  if (setjmp((*img_fn.png_set_longjmp_fn((png), longjmp, sizeof(jmp_buf))))) {
+    img_fn.png_destroy_read_struct(&png, &info, NULL);
     fclose(fp);
     free(buf);
     free(rows);
     return NULL;
   }
 
-  png_init_io(png, fp);
-  png_read_info(png, info);
+  img_fn.png_init_io(png, fp);
+  img_fn.png_read_info(png, info);
 
   png_uint_32 w = 0;
   png_uint_32 h = 0;
   int depth = 0;
   int ctype = 0;
-  png_get_IHDR(png, info, &w, &h, &depth, &ctype, NULL, NULL, NULL);
+  img_fn.png_get_IHDR(png, info, &w, &h, &depth, &ctype, NULL, NULL, NULL);
 
   /* 尺寸先过闸再往下走。
    *
@@ -577,23 +707,23 @@ static uint8_t *decode_png_rgba(const char *path, int *out_w, int *out_h) {
    * 逐行写进去时才摸到的，结果不是「这次调用失败」，而是整台机器被拖进
    * 换页，服务一起僵住。所以判据放在分配之前，按像素数写。 */
   if (w == 0 || h == 0 || (uint64_t)w * (uint64_t)h > MOONIMAGE_MAX_PX) {
-    png_destroy_read_struct(&png, &info, NULL);
+    img_fn.png_destroy_read_struct(&png, &info, NULL);
     fclose(fp);
     return NULL;
   }
 
   /* 统一成 8 位 RGBA：调色板展开、低位深补齐、灰度转 RGB、没有 alpha 就补一个 */
-  png_set_expand(png);
-  png_set_strip_16(png);
-  png_set_gray_to_rgb(png);
-  png_set_add_alpha(png, 0xFF, PNG_FILLER_AFTER);
-  png_read_update_info(png, info);
+  img_fn.png_set_expand(png);
+  img_fn.png_set_strip_16(png);
+  img_fn.png_set_gray_to_rgb(png);
+  img_fn.png_set_add_alpha(png, 0xFF, PNG_FILLER_AFTER);
+  img_fn.png_read_update_info(png, info);
 
-  size_t rowbytes = png_get_rowbytes(png, info);
+  size_t rowbytes = img_fn.png_get_rowbytes(png, info);
   buf = (uint8_t *)malloc(rowbytes * h);
   rows = (png_bytep *)malloc(sizeof(png_bytep) * h);
   if (buf == NULL || rows == NULL) {
-    png_destroy_read_struct(&png, &info, NULL);
+    img_fn.png_destroy_read_struct(&png, &info, NULL);
     fclose(fp);
     free(buf);
     free(rows);
@@ -602,9 +732,9 @@ static uint8_t *decode_png_rgba(const char *path, int *out_w, int *out_h) {
   for (png_uint_32 y = 0; y < h; y++) {
     rows[y] = buf + (size_t)y * rowbytes;
   }
-  png_read_image(png, rows);
-  png_read_end(png, NULL);
-  png_destroy_read_struct(&png, &info, NULL);
+  img_fn.png_read_image(png, rows);
+  img_fn.png_read_end(png, NULL);
+  img_fn.png_destroy_read_struct(&png, &info, NULL);
   fclose(fp);
   free(rows);
 
@@ -789,31 +919,32 @@ int32_t moonbit_image_jpeg_to_file(const char *src_path, int32_t dst_w,
 /* ---- 归一化矩形裁剪 ------------------------------------------------------ */
 
 static int jpeg_header_dims(const char *path, int *out_w, int *out_h) {
+  if (img_load() != 0) return 1;
   struct jpeg_decompress_struct cinfo;
   jpeg_jmp jerr;
   /* setjmp 之后被改动的自动变量要是 volatile，否则长跳回来时值可能是旧的 */
   volatile int created = 0;
   jerr.pub.error_exit = jpeg_fail;
   jerr.pub.output_message = jpeg_quiet;
-  cinfo.err = jpeg_std_error(&jerr.pub);
+  cinfo.err = img_fn.jpeg_std_error(&jerr.pub);
   jerr.pub.error_exit = jpeg_fail;
   jerr.pub.output_message = jpeg_quiet;
   FILE *volatile fp = NULL;
   if (setjmp(jerr.jb)) {
     /* 只有真正 create 过才 destroy：对未初始化的结构体做析构会直接段错误 */
-    if (created) jpeg_destroy_decompress(&cinfo);
+    if (created) img_fn.jpeg_destroy_decompress(&cinfo);
     if (fp != NULL) fclose(fp);
     return 1;
   }
   fp = fopen(path, "rb");
   if (fp == NULL) return 1;
-  jpeg_create_decompress(&cinfo);
+  img_fn.jpeg_CreateDecompress(&cinfo, JPEG_LIB_VERSION, (size_t)sizeof(struct jpeg_decompress_struct));
   created = 1;
-  jpeg_stdio_src(&cinfo, fp);
-  jpeg_read_header(&cinfo, TRUE);
+  img_fn.jpeg_stdio_src(&cinfo, fp);
+  img_fn.jpeg_read_header(&cinfo, TRUE);
   *out_w = (int)cinfo.image_width;
   *out_h = (int)cinfo.image_height;
-  jpeg_destroy_decompress(&cinfo);
+  img_fn.jpeg_destroy_decompress(&cinfo);
   fclose(fp);
   return 0;
 }

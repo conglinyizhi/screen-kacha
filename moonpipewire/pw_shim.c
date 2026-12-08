@@ -26,7 +26,17 @@
  * 对 MoonBit 暴露的入口：start / stop / latest / 宽高 / 序号 / 流状态与目标 node。
  */
 #include <moonbit.h>
+#include <stdint.h>
 
+#if defined(__linux__) && defined(__has_include)
+#if __has_include(<pipewire/pipewire.h>)
+#define MOONPIPEWIRE_ENABLED 1
+#endif
+#endif
+
+#ifdef MOONPIPEWIRE_ENABLED
+
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -37,11 +47,77 @@
 
 #include <pthread.h>
 #include <signal.h>
-#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+/* 运行时动态加载 libpipewire-0.3，不在 moon.pkg 里写死 -lpipewire-0.3，
+ * 免得把 Windows/macOS 的链接器一起卡死。 */
+static struct {
+    int loaded;
+    void *lib;
+    void (*init)(int *argc, char **argv[]);
+    struct pw_thread_loop *(*thread_loop_new)(const char *name, const struct spa_dict *props);
+    void (*thread_loop_destroy)(struct pw_thread_loop *loop);
+    int (*thread_loop_start)(struct pw_thread_loop *loop);
+    void (*thread_loop_stop)(struct pw_thread_loop *loop);
+    void (*thread_loop_lock)(struct pw_thread_loop *loop);
+    void (*thread_loop_unlock)(struct pw_thread_loop *loop);
+    struct pw_loop *(*thread_loop_get_loop)(struct pw_thread_loop *loop);
+    struct pw_context *(*context_new)(struct pw_loop *main_loop, struct pw_properties *props, size_t user_data_size);
+    void (*context_destroy)(struct pw_context *context);
+    struct pw_core *(*context_connect)(struct pw_context *context, struct pw_properties *props, size_t user_data_size);
+    struct pw_properties *(*properties_new)(const char *key, ...);
+    struct pw_stream *(*stream_new)(struct pw_core *core, const char *name, struct pw_properties *props);
+    void (*stream_destroy)(struct pw_stream *stream);
+    void (*stream_add_listener)(struct pw_stream *stream, struct spa_hook *listener, const struct pw_stream_events *events, void *data);
+    int (*stream_connect)(struct pw_stream *stream, enum pw_direction direction, uint32_t target_id, enum pw_stream_flags flags, const struct spa_pod **params, uint32_t n_params);
+    int (*stream_disconnect)(struct pw_stream *stream);
+    struct pw_buffer *(*stream_dequeue_buffer)(struct pw_stream *stream);
+    int (*stream_queue_buffer)(struct pw_stream *stream, struct pw_buffer *buffer);
+    const char *(*stream_state_as_string)(enum pw_stream_state state);
+} pw_fn;
+
+static int pw_load(void) {
+    if (pw_fn.loaded > 0) return 0;
+    if (pw_fn.loaded < 0) return -1;
+    void *h = dlopen("libpipewire-0.3.so.0", RTLD_LAZY);
+    if (!h) h = dlopen("libpipewire-0.3.so", RTLD_LAZY);
+    if (!h) {
+        pw_fn.loaded = -1;
+        return -1;
+    }
+    pw_fn.lib = h;
+#define PW_SYM(field, sym) do { \
+    void *p = dlsym(h, sym); \
+    if (!p) { pw_fn.loaded = -1; return -1; } \
+    *(void **)(&pw_fn.field) = p; \
+} while (0)
+    PW_SYM(init, "pw_init");
+    PW_SYM(thread_loop_new, "pw_thread_loop_new");
+    PW_SYM(thread_loop_destroy, "pw_thread_loop_destroy");
+    PW_SYM(thread_loop_start, "pw_thread_loop_start");
+    PW_SYM(thread_loop_stop, "pw_thread_loop_stop");
+    PW_SYM(thread_loop_lock, "pw_thread_loop_lock");
+    PW_SYM(thread_loop_unlock, "pw_thread_loop_unlock");
+    PW_SYM(thread_loop_get_loop, "pw_thread_loop_get_loop");
+    PW_SYM(context_new, "pw_context_new");
+    PW_SYM(context_destroy, "pw_context_destroy");
+    PW_SYM(context_connect, "pw_context_connect");
+    PW_SYM(properties_new, "pw_properties_new");
+    PW_SYM(stream_new, "pw_stream_new");
+    PW_SYM(stream_destroy, "pw_stream_destroy");
+    PW_SYM(stream_add_listener, "pw_stream_add_listener");
+    PW_SYM(stream_connect, "pw_stream_connect");
+    PW_SYM(stream_disconnect, "pw_stream_disconnect");
+    PW_SYM(stream_dequeue_buffer, "pw_stream_dequeue_buffer");
+    PW_SYM(stream_queue_buffer, "pw_stream_queue_buffer");
+    PW_SYM(stream_state_as_string, "pw_stream_state_as_string");
+#undef PW_SYM
+    pw_fn.loaded = 1;
+    return 0;
+}
 
 struct pwshim {
     /* loop 线程和它跑的那条 loop。所有 pw_* 对象都挂在这条 loop 上，
@@ -95,13 +171,13 @@ static int64_t now_ms(void) {
 
 static void on_process(void *userdata) {
     struct pwshim *s = userdata;
-    struct pw_buffer *b = pw_stream_dequeue_buffer(s->stream);
+    struct pw_buffer *b = pw_fn.stream_dequeue_buffer(s->stream);
     if (b == NULL) {
         return;
     }
     struct spa_buffer *buf = b->buffer;
     if (buf->datas[0].data == NULL || buf->datas[0].chunk->size == 0) {
-        pw_stream_queue_buffer(s->stream, b);
+        pw_fn.stream_queue_buffer(s->stream, b);
         return;
     }
 
@@ -114,7 +190,7 @@ static void on_process(void *userdata) {
 
     /* 旧缓冲还给 PipeWire，让它继续复用 */
     if (old != NULL) {
-        pw_stream_queue_buffer(s->stream, old);
+        pw_fn.stream_queue_buffer(s->stream, old);
     }
 }
 
@@ -175,7 +251,7 @@ static void on_state_changed(void *userdata, enum pw_stream_state old,
     }
     pthread_mutex_unlock(&s->lock);
     if (error != NULL) {
-        snprintf(s->err, sizeof(s->err), "%s: %s", pw_stream_state_as_string(state), error);
+        snprintf(s->err, sizeof(s->err), "%s: %s", pw_fn.stream_state_as_string(state), error);
     }
 }
 
@@ -219,15 +295,15 @@ static FILE *open_private(const char *path) {
 static void destroy_objects_locked(struct pw_buffer *held) {
     (void)held;
     if (g.stream != NULL) {
-        pw_stream_disconnect(g.stream);
-        pw_stream_destroy(g.stream);
+        pw_fn.stream_disconnect(g.stream);
+        pw_fn.stream_destroy(g.stream);
         g.stream = NULL;
     }
     if (g.context != NULL) {
         /* context 是我们自己 pw_context_new 出来的，每轮重连一个，
          * 必须在这里销毁。原来用 pw_stream_new_simple，它内部又建了
          * 一套 context + core，我们拿不到句柄，于是每轮重连漏一个。 */
-        pw_context_destroy(g.context);
+        pw_fn.context_destroy(g.context);
         g.context = NULL;
     }
 }
@@ -267,8 +343,11 @@ int32_t moonbit_pw_shim_start(int32_t node_id, const char *app_name) {
     g.target_node = (int)node_id;
     g.err[0] = '\0';
 
-    pw_init(NULL, NULL);
-    g.loop = pw_thread_loop_new("screen-kacha-pw", NULL);
+    if (pw_load() != 0) {
+        return -10;
+    }
+    pw_fn.init(NULL, NULL);
+    g.loop = pw_fn.thread_loop_new("screen-kacha-pw", NULL);
     if (g.loop == NULL) {
         return -1;
     }
@@ -286,29 +365,29 @@ int32_t moonbit_pw_shim_start(int32_t node_id, const char *app_name) {
      * 线程一起来就在跑 loop，那时再建对象就是和 loop 线程并发访问。 */
     int32_t rc = 0;
     struct pw_core *core = NULL;
-    pw_thread_loop_lock(g.loop);
-    g.context = pw_context_new(pw_thread_loop_get_loop(g.loop), NULL, 0);
+    pw_fn.thread_loop_lock(g.loop);
+    g.context = pw_fn.context_new(pw_fn.thread_loop_get_loop(g.loop), NULL, 0);
     if (g.context == NULL) {
         rc = -2;
         goto unlock;
     }
-    core = pw_context_connect(g.context, NULL, 0);
+    core = pw_fn.context_connect(g.context, NULL, 0);
     if (core == NULL) {
         rc = -3;
         goto unlock;
     }
     /* 不用 pw_stream_new_simple：那个函数会自己再建一个 context + core，
      * 句柄拿不到，销毁也就无从谈起（每轮重连漏一个 context 的老毛病）。 */
-    g.stream = pw_stream_new(
+    g.stream = pw_fn.stream_new(
         core, stream_name,
-        pw_properties_new(PW_KEY_MEDIA_TYPE, "Video", PW_KEY_MEDIA_CATEGORY, "Capture",
+        pw_fn.properties_new(PW_KEY_MEDIA_TYPE, "Video", PW_KEY_MEDIA_CATEGORY, "Capture",
                           PW_KEY_MEDIA_ROLE, "Screen", PW_KEY_TARGET_OBJECT, node,
                           PW_KEY_APP_NAME, app, NULL));
     if (g.stream == NULL) {
         rc = -4;
         goto unlock;
     }
-    pw_stream_add_listener(g.stream, &g.stream_listener, &stream_events, &g);
+    pw_fn.stream_add_listener(g.stream, &g.stream_listener, &stream_events, &g);
 
     {
         uint8_t params_buf[1024];
@@ -323,7 +402,7 @@ int32_t moonbit_pw_shim_start(int32_t node_id, const char *app_name) {
                                    SPA_VIDEO_FORMAT_RGBx),
             0);
 
-        if (pw_stream_connect(g.stream, PW_DIRECTION_INPUT, PW_ID_ANY,
+        if (pw_fn.stream_connect(g.stream, PW_DIRECTION_INPUT, PW_ID_ANY,
                               PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS, params,
                               1) < 0) {
             rc = -5;
@@ -336,9 +415,9 @@ unlock:
         /* 走到这儿还没连上，on_process 不可能跑过，held 一定是空的 */
         destroy_objects_locked(NULL);
     }
-    pw_thread_loop_unlock(g.loop);
+    pw_fn.thread_loop_unlock(g.loop);
     if (rc != 0) {
-        pw_thread_loop_destroy(g.loop);
+        pw_fn.thread_loop_destroy(g.loop);
         g.loop = NULL;
         return rc;
     }
@@ -346,12 +425,12 @@ unlock:
     /* 线程放在最后启动。start 内部要拿同一把锁，锁着调会把自己等死。
      *
      * 从这里开始 loop 线程真的在跑，回调随时可能进来。 */
-    if (pw_thread_loop_start(g.loop) < 0) {
-        pw_thread_loop_lock(g.loop);
+    if (pw_fn.thread_loop_start(g.loop) < 0) {
+        pw_fn.thread_loop_lock(g.loop);
         destroy_objects_locked(NULL);
-        pw_thread_loop_unlock(g.loop);
-        pw_thread_loop_stop(g.loop);
-        pw_thread_loop_destroy(g.loop);
+        pw_fn.thread_loop_unlock(g.loop);
+        pw_fn.thread_loop_stop(g.loop);
+        pw_fn.thread_loop_destroy(g.loop);
         g.loop = NULL;
         return -6;
     }
@@ -559,16 +638,51 @@ int32_t moonbit_pw_shim_stop(void) {
      * context），而对象照样被释放了 —— loop 线程还在回调里访问已经没了的
      * stream / buffer，这就是那两次崩溃的根。现在锁着做：loop 线程停在
      * 原地，拆完才放它走，之后它只会看到 quit。 */
-    pw_thread_loop_lock(g.loop);
+    pw_fn.thread_loop_lock(g.loop);
     destroy_objects_locked(held);
-    pw_thread_loop_unlock(g.loop);
+    pw_fn.thread_loop_unlock(g.loop);
 
     /* 先停线程，再销毁 loop 本体：反过来的话线程还在跑、对象已经释放。
      * stop 内部要拿同一把锁，所以必须在 unlock 之后调 —— 锁是递归的，
      * 持着锁调会把自己等死。 */
-    pw_thread_loop_stop(g.loop);
-    pw_thread_loop_destroy(g.loop);
+    pw_fn.thread_loop_stop(g.loop);
+    pw_fn.thread_loop_destroy(g.loop);
     g.loop = NULL;
     g.started = 0;
     return 0;
 }
+
+#else /* !MOONPIPEWIRE_ENABLED */
+
+MOONBIT_FFI_EXPORT int32_t moonbit_pw_shim_start(int32_t node_id, const char *app_name) {
+    (void)node_id; (void)app_name;
+    return -1;
+}
+MOONBIT_FFI_EXPORT int32_t moonbit_pw_shim_stop(void) { return 0; }
+MOONBIT_FFI_EXPORT int32_t moonbit_pw_shim_width(void) { return 0; }
+MOONBIT_FFI_EXPORT int32_t moonbit_pw_shim_height(void) { return 0; }
+MOONBIT_FFI_EXPORT int64_t moonbit_pw_shim_seq(void) { return 0; }
+MOONBIT_FFI_EXPORT int32_t moonbit_pw_shim_state(void) { return 0; }
+MOONBIT_FFI_EXPORT int32_t moonbit_pw_shim_target_node(void) { return 0; }
+MOONBIT_FFI_EXPORT int64_t moonbit_pw_shim_ts_ms(void) { return 0; }
+MOONBIT_FFI_EXPORT const char *moonbit_pw_shim_error(void) { return "pipewire unavailable"; }
+MOONBIT_FFI_EXPORT int32_t moonbit_pw_shim_latest(uint8_t *dst, int32_t cap) {
+    (void)dst; (void)cap;
+    return 0;
+}
+MOONBIT_FFI_EXPORT int32_t moonbit_pw_save_raw(const char *path) {
+    (void)path;
+    return -1;
+}
+MOONBIT_FFI_EXPORT int32_t moonbit_pw_save_raw_consistent(const char *path) {
+    (void)path;
+    return -1;
+}
+MOONBIT_FFI_EXPORT int32_t moonbit_pw_saved_w(void) { return 0; }
+MOONBIT_FFI_EXPORT int32_t moonbit_pw_saved_h(void) { return 0; }
+MOONBIT_FFI_EXPORT int32_t moonbit_pw_kill(int32_t pid) {
+    (void)pid;
+    return -1;
+}
+
+#endif

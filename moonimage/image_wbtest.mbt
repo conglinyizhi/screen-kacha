@@ -608,6 +608,9 @@ async test "素材路径不存在时返回 false，不崩" {
 /// 本地用户在可预测的路径上预置一个链接，就能把截图写到任意文件；
 /// 写出来的图本机别的用户也读得到。现在 O_NOFOLLOW 加 0600，父目录 0700。
 async test "输出不跟随符号链接" {
+  if @util.is_windows() {
+    return
+  }
   let dir = "/tmp/moonimage-test"
   let _ = @fs.mkdir(dir, permission=0o700, recursive=true) catch { _ => () }
   let victim = "\{dir}/victim.txt"
@@ -632,6 +635,9 @@ async test "输出不跟随符号链接" {
 /// 配额打满）就把进程杀了，而不是让这次请求返回 500。现在改成 longjmp。
 /// 用 /dev/full 造一个「打开成功但写必失败」的目标。
 async test "编码写盘失败只返回 false，不退出进程" {
+  if @util.is_windows() {
+    return
+  }
   let src = put_bgra("full.bgra", make_bgra(16, 16, fn(_x, _y) { (1, 2, 3) }))
   // 写 /dev/full 必然 ENOSPC。要是还走 exit()，这行之后测试进程就没了。
   assert_false(bgra_to_jpeg(src, 16, 16, 0, 82, "/dev/full"))
