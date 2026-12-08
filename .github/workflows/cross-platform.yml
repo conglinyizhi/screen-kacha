@@ -26,8 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    if: ${{ inputs.target_os == 'all' || inputs.target_os == matrix.os }}
+        os: ${{ fromJSON(inputs.target_os == 'all' && '["ubuntu-latest", "windows-latest", "macos-latest"]' || format('["{0}"]', inputs.target_os)) }}
     steps:
       - uses: actions/checkout@v5
 
