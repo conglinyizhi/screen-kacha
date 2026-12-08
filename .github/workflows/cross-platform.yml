@@ -1,0 +1,92 @@
+name: Cross-Platform Check
+
+# 手动触发，避免每次 push 都烧三平台 runner 分钟数
+on:
+  workflow_dispatch:
+    inputs:
+      target_os:
+        description: "Runner OS to test (all / windows-latest / macos-latest / ubuntu-latest)"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - windows-latest
+          - macos-latest
+          - ubuntu-latest
+
+concurrency:
+  group: cross-platform-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    if: ${{ inputs.target_os == 'all' || inputs.target_os == matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up MoonBit (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          irm https://cli.moonbitlang.com/install/powershell.ps1 | iex
+          "$env:USERPROFILE\.moon\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Set up MoonBit (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+
+      - name: Install Linux deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libpipewire-0.3-dev libjpeg-dev libwebp-dev libpng-dev
+
+      - name: Install macOS deps
+        if: runner.os == 'macOS'
+        run: |
+          brew install jpeg webp libpng
+          echo "CPATH=$(brew --prefix)/include" >> "$GITHUB_ENV"
+
+      - name: Install Windows deps (vcpkg)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          vcpkg install libjpeg-turbo:x64-windows libwebp:x64-windows libpng:x64-windows
+          $inc = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\include"
+          $bin = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\bin"
+          if ($env:INCLUDE) {
+            "INCLUDE=$inc;$env:INCLUDE" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          } else {
+            "INCLUDE=$inc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Toolchain & Update
+        run: |
+          moon version
+          moon update
+
+      - name: Check & Test (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          moon check --target native --deny-warn
+          moon test --target native
+          moon build --target native cmd/main cmd/tray cmd/portal cmd/cursor
+
+      - name: Check & Test (Windows / macOS)
+        if: runner.os != 'Linux'
+        run: |
+          moon check --target native --deny-warn . moonutil moonimage moonpipewire cmd/main cmd/tray cmd/imgtest cmd/embedgen
+          moon test --target native . moonutil moonimage moonpipewire cmd/main cmd/tray cmd/imgtest cmd/embedgen
+          moon build --target native cmd/main cmd/tray
