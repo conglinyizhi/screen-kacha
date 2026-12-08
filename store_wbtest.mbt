@@ -22,6 +22,9 @@ test "current_uid 与进程一致" {
 /// Wayland 找不到时报错要写清楚找的是哪个目录 —— uid 或 XDG_RUNTIME_DIR
 /// 不对的时候，这行是唯一能看出问题在哪的线索。
 async test "Wayland 未就绪的报错带上目录" {
+  if !@util.is_linux() {
+    return
+  }
   let store = Store::new(
     shot="/tmp/none.jpg",
     wl_dir="/nonexistent-runtime-dir-xyz",

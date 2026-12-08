@@ -84,8 +84,19 @@ jobs:
           moon test --target native
           moon build --target native cmd/main cmd/tray cmd/portal cmd/cursor
 
-      - name: Check & Test (Windows / macOS)
-        if: runner.os != 'Linux'
+      - name: Check & Test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          moon check --target native --deny-warn . moonutil moonimage moonpipewire cmd/main cmd/tray cmd/imgtest cmd/embedgen
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          moon test --target native . moonutil moonimage moonpipewire cmd/main cmd/tray cmd/imgtest cmd/embedgen
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          moon build --target native cmd/main cmd/tray
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Check & Test (macOS)
+        if: runner.os == 'macOS'
         run: |
           moon check --target native --deny-warn . moonutil moonimage moonpipewire cmd/main cmd/tray cmd/imgtest cmd/embedgen
           moon test --target native . moonutil moonimage moonpipewire cmd/main cmd/tray cmd/imgtest cmd/embedgen
