@@ -401,6 +401,36 @@ int32_t moonbit_screen_kacha_http_get(int32_t port, const char *path, uint8_t *b
   if (!body) return -1;
   body += 4;
   int blen = (int)(raw + total - body);
+  // 服务端（crescent）即使面对 HTTP/1.0 也会回 Transfer-Encoding: chunked，
+  // 正文前后带 `<hex>\r\n...\r\n0\r\n\r\n`，不解 chunked 会导致 @json.parse 失败。
+  if (strstr(raw, "Transfer-Encoding: chunked") != NULL ||
+      strstr(raw, "transfer-encoding: chunked") != NULL) {
+    char *decoded = (char *)malloc((size_t)cap);
+    if (!decoded) return -1;
+    int dlen = 0;
+    char *p = body;
+    char *end = body + blen;
+    while (p < end) {
+      char *crlf = strstr(p, "\r\n");
+      if (!crlf || crlf >= end) break;
+      long chunk_sz = strtol(p, NULL, 16);
+      if (chunk_sz <= 0) break;
+      p = crlf + 2;
+      if (p + chunk_sz > end) chunk_sz = (long)(end - p);
+      int copy_n = (int)chunk_sz;
+      if (dlen + copy_n >= cap) copy_n = cap - 1 - dlen;
+      if (copy_n > 0) {
+        memcpy(decoded + dlen, p, (size_t)copy_n);
+        dlen += copy_n;
+      }
+      p += chunk_sz;
+      if (p + 2 <= end && p[0] == '\r' && p[1] == '\n') p += 2;
+    }
+    decoded[dlen] = 0;
+    memcpy(buf, decoded, (size_t)dlen + 1);
+    free(decoded);
+    return dlen;
+  }
   if (blen >= cap) blen = cap - 1;
   memcpy(buf, body, (size_t)blen);
   buf[blen] = 0;
