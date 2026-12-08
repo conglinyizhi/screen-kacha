@@ -4,6 +4,10 @@ package "conglinyizhi/screen-kacha/cmd/tray"
 // Values
 pub fn alert(String, String, String) -> Unit
 
+pub let emb_data : Array[String]
+
+pub let emb_paths : Array[String]
+
 pub fn icons_for(String) -> Array[PixelIcon]
 
 pub fn inform(String, String) -> Unit

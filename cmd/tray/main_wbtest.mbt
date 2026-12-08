@@ -128,3 +128,33 @@ test "勿扰开关：读不到时按 Plasma 默认值，读得到时照抄" {
   assert_true(dnd_value_or_default("true\n"))
   assert_false(dnd_value_or_default("false\n"))
 }
+
+///|
+/// PNG-in-ICO 封装：前 6 字节 ICONDIR、第 6..22 字节 ICONDIRENTRY（44x44, 32bpp, size LE, offset=22），后面紧跟原 PNG。
+test "wrap_png_as_ico 头部格式与长度正确" {
+  let fake_png = b"\x89PNG\r\n\x1a\n"
+  let ico = wrap_png_as_ico(fake_png)
+  assert_eq(ico.length(), 22 + fake_png.length())
+  assert_eq(ico[0], b'\x00')
+  assert_eq(ico[2], b'\x01')
+  assert_eq(ico[4], b'\x01')
+  assert_eq(ico[6], b'\x2c')
+  assert_eq(ico[7], b'\x2c')
+  assert_eq(ico[12], b'\x20')
+  assert_eq(ico[14], b'\x08')
+  assert_eq(ico[18], b'\x16')
+  assert_eq(ico[22], b'\x89')
+  assert_eq(ico[23], b'\x50')
+}
+
+///|
+/// 内嵌图标路径映射：命中用映射路径，未命中（如 Linux 空表）保留原图标名。
+test "resolve_tray_icon_arg 映射命中与退回原名" {
+  let m : Map[String, String] = { "screen-kacha-ok": "/tmp/ok.ico" }
+  assert_eq(resolve_tray_icon_arg("screen-kacha-ok", m), "/tmp/ok.ico")
+  assert_eq(resolve_tray_icon_arg("screen-kacha-warn", m), "screen-kacha-warn")
+  assert_eq(
+    resolve_tray_icon_arg("screen-kacha-ok", Map([])),
+    "screen-kacha-ok",
+  )
+}

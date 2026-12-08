@@ -164,11 +164,21 @@ fn resolve_port(configured : Int32) -> Int32 {
 
 ///|
 /// 查一次健康状态，同时更新图标和悬停文案。
-fn poll_icon(t : @systray.Tray, port : Int32) -> Unit {
+/// 返回本次实际传给托盘的图标参数（用于去重，避免每次轮询重复加载文件）。
+fn poll_icon(
+  t : @systray.Tray,
+  port : Int32,
+  last_icon : String,
+  icon_map : Map[String, String],
+) -> String {
   let body = http_get(port, "/health", 2048)
   let st = judge_health(parse_health(body))
   let _ = t.set_tooltip(st.title)
-  let _ = t.set_icon(Some(st.icon))
+  let icon_arg = resolve_tray_icon_arg(st.icon, icon_map)
+  if icon_arg != last_icon {
+    let _ = t.set_icon(Some(icon_arg))
+  }
+  icon_arg
 }
 
 ///|
@@ -587,10 +597,16 @@ fn main raise {
     exit_now(0)
   }
   let base = "http://127.0.0.1:\{port}"
+  let icon_map = if @util.is_linux() { Map([]) } else { prepare_tray_icons() }
+  let init_icon = if @util.is_linux() {
+    "video-display"
+  } else {
+    resolve_tray_icon_arg("screen-kacha-dead", icon_map)
+  }
   let t = match
     @systray.create(
       identifier="screen-kacha",
-      icon=Some("video-display"),
+      icon=Some(init_icon),
       tooltip="screen-kacha 屏幕快照",
     ) {
     Ok(tr) => tr
@@ -699,6 +715,7 @@ fn main raise {
   write_tray_owner()
   let mut running = true
   let mut last_poll = 0L
+  let mut last_icon = init_icon
   while running {
     if should_stop() != 0 {
       if @util.is_linux() {
@@ -782,10 +799,12 @@ fn main raise {
             if set_boot(next) {
               boot_on = next
             } else {
-              alert(
-                "开机启动设置失败", "调用 systemctl 失败了。可以用 journalctl --user -xe 看看具体原因。",
-                "boot",
-              )
+              let msg = if @util.is_linux() {
+                "调用 systemctl 失败了。可以用 journalctl --user -xe 看看具体原因。"
+              } else {
+                "写入系统开机启动项失败了。请检查当前用户权限或安全软件拦截。"
+              }
+              alert("开机启动设置失败", msg, "boot")
             }
             sync_menu()
           }
@@ -853,7 +872,7 @@ fn main raise {
     let now = @util.now_ms()
     if last_poll == 0L || now - last_poll >= 2000L {
       last_poll = now
-      poll_icon(t, port)
+      last_icon = poll_icon(t, port, last_icon, icon_map)
       write_tray_owner()
     }
     let _ = child_service_alive()

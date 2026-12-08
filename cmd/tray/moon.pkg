@@ -4,6 +4,7 @@ import {
   "moonbitlang/core/argparse",
   "justjavac/tray" @systray,
   "moonbit-community/auto_launch" @autolaunch,
+  "conglinyizhi/moon-embed" @embed,
   "moonbitlang/core/encoding/utf8",
   "moonbitlang/core/json",
 }
