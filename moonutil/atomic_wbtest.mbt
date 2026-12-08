@@ -126,6 +126,9 @@ async test "原子写：父目录不存在就建" {
 ///
 /// 注意：以 root 跑测试时这条会失败（root 无视目录权限）。
 async test "原子写：写失败时旧内容不变" {
+  if is_windows() {
+    return
+  }
   let dir = "/tmp/ssmb-atomic-readonly"
   fresh_dir(dir)
   let path = "\{dir}/access.conf"

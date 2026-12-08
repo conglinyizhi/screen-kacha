@@ -138,14 +138,65 @@ pub fn current_uid() -> Int32 {
 }
 
 ///|
+extern "c" fn platform_tag_raw() -> Int32 = "moonbit_util_platform"
+
+///|
+/// 运行时平台判断：1 = Windows, 2 = Linux, 3 = macOS
+pub fn is_windows() -> Bool {
+  platform_tag_raw() == 1
+}
+
+///|
+pub fn is_linux() -> Bool {
+  platform_tag_raw() == 2
+}
+
+///|
+pub fn is_macos() -> Bool {
+  platform_tag_raw() == 3
+}
+
+///|
+/// 跨平台默认路径解析：Windows 用 LOCALAPPDATA / TEMP，Unix 走 XDG。
 pub fn runtime_paths() -> RuntimePaths {
-  runtime_paths_with(
-    @env.get_env_var("XDG_STATE_HOME"),
-    @env.get_env_var("XDG_CONFIG_HOME"),
-    @env.get_env_var("XDG_RUNTIME_DIR"),
-    @env.get_env_var("HOME"),
-    current_uid(),
-  )
+  if is_windows() {
+    let local_app = @env.get_env_var("LOCALAPPDATA")
+    let appdata = @env.get_env_var("APPDATA")
+    let tmp = match @env.get_env_var("TEMP") {
+      Some(t) if t != "" => t
+      _ =>
+        match local_app {
+          Some(l) if l != "" => "\{l}/Temp"
+          _ => "C:/Windows/Temp"
+        }
+    }
+    let state_base = match local_app {
+      Some(l) if l != "" => Some("\{l}/screen-kacha")
+      _ => None
+    }
+    let cfg_path = match appdata {
+      Some(a) if a != "" => "\{a}/screen-kacha/access.conf"
+      _ =>
+        match local_app {
+          Some(l) if l != "" => "\{l}/screen-kacha/access.conf"
+          _ => "access.conf"
+        }
+    }
+    {
+      state_dir: state_base,
+      access_conf: cfg_path,
+      runtime_dir: tmp,
+      app_runtime_dir: "\{tmp}/screen-kacha",
+    }
+  } else {
+    runtime_paths_with(
+      @env.get_env_var("XDG_STATE_HOME"),
+      @env.get_env_var("XDG_CONFIG_HOME"),
+      @env.get_env_var("XDG_RUNTIME_DIR"),
+      @env.get_env_var("HOME"),
+      current_uid(),
+    )
+  }
 }
 
 ///|
@@ -199,11 +250,19 @@ pub fn instance_state_dir_with(
 
 ///|
 pub fn instance_state_dir(instance : String) -> String? {
-  instance_state_dir_with(
-    @env.get_env_var("XDG_STATE_HOME"),
-    @env.get_env_var("HOME"),
-    Some(instance),
-  )
+  let name = instance
+  if !valid_instance_name(name) {
+    return None
+  }
+  match state_dir() {
+    Some(dir) =>
+      if name == "default" {
+        Some(dir)
+      } else {
+        Some("\{dir}/instances/\{name}")
+      }
+    None => None
+  }
 }
 
 ///|

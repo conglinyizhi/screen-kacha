@@ -26,6 +26,12 @@ pub fn instance_state_dir(String) -> String?
 
 pub fn instance_state_dir_with(String?, String?, String?) -> String?
 
+pub fn is_linux() -> Bool
+
+pub fn is_macos() -> Bool
+
+pub fn is_windows() -> Bool
+
 pub fn now_ms() -> Int64
 
 pub fn parse_flag(String) -> Bool

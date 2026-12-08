@@ -1,18 +1,102 @@
 // 原子写小文件：临时文件（带 pid 和序号）→ fsync → rename。
 //
-// 为什么在 C 里而不是 MoonBit：托盘是同步的单线程 D-Bus 循环，MoonBit 的
+// 为什么在 C 里而不是 MoonBit：托盘是同步的单线程循环，MoonBit 的
 // @fs 全是 async，那边调不进来；而端口文件、portal.node、access.conf 三处
 // 必须用同一份实现，不然「原子写」这件事要维护三遍，改一处漏两处。
 #include <moonbit.h>
 
 #include <errno.h>
-#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <direct.h>
+#include <process.h>
+
+MOONBIT_FFI_EXPORT
+int32_t moonbit_util_platform(void) { return 1; }
+
+MOONBIT_FFI_EXPORT
+int32_t moonbit_util_current_uid(void) { return 0; }
+
+static void mkdir_parents(const char *path) {
+  char buf[4096];
+  size_t n = strlen(path);
+  if (n >= sizeof(buf)) return;
+  memcpy(buf, path, n + 1);
+  for (size_t i = 1; i < n; i++) {
+    if (buf[i] != '/' && buf[i] != '\\') continue;
+    if (i == 2 && buf[1] == ':') continue;
+    char saved = buf[i];
+    buf[i] = 0;
+    _mkdir(buf);
+    buf[i] = saved;
+  }
+}
+
+static LONG g_seq = 0;
+
+MOONBIT_FFI_EXPORT
+int32_t moonbit_util_write_atomic(const char *path, uint8_t *data,
+                                  int32_t len) {
+  if (path == NULL || *path == '\0') return -EINVAL;
+  if (len < 0) return -EINVAL;
+  if (len > 0 && data == NULL) return -EINVAL;
+
+  mkdir_parents(path);
+
+  LONG seq = InterlockedIncrement(&g_seq);
+  char tmp[4200];
+  int n = snprintf(tmp, sizeof(tmp), "%s.tmp.%d.%ld", path, (int)_getpid(),
+                   (long)seq);
+  if (n < 0 || (size_t)n >= sizeof(tmp)) return -ENAMETOOLONG;
+
+  HANDLE h = CreateFileA(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                         FILE_ATTRIBUTE_NORMAL, NULL);
+  if (h == INVALID_HANDLE_VALUE) {
+    DWORD err = GetLastError();
+    return err == ERROR_ACCESS_DENIED ? -EACCES : -EIO;
+  }
+
+  int32_t rc = 0;
+  int32_t off = 0;
+  while (off < len) {
+    DWORD wrote = 0;
+    if (!WriteFile(h, data + off, (DWORD)(len - off), &wrote, NULL)) {
+      rc = -EIO;
+      break;
+    }
+    off += (int32_t)wrote;
+  }
+  if (rc == 0) FlushFileBuffers(h);
+  CloseHandle(h);
+  if (rc == 0 && !MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    rc = -EIO;
+  }
+  if (rc != 0) DeleteFileA(tmp);
+  return rc;
+}
+
+#else
+
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+
+MOONBIT_FFI_EXPORT
+int32_t moonbit_util_platform(void) {
+#if defined(__APPLE__)
+  return 3;
+#elif defined(__linux__)
+  return 2;
+#else
+  return 0;
+#endif
+}
 
 MOONBIT_FFI_EXPORT
 int32_t moonbit_util_current_uid(void) { return (int32_t)getuid(); }
@@ -82,3 +166,5 @@ int32_t moonbit_util_write_atomic(const char *path, uint8_t *data,
   if (rc != 0) unlink(tmp);
   return rc;
 }
+
+#endif

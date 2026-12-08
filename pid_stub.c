@@ -1,5 +1,120 @@
 #include <moonbit.h>
 
+#ifdef _WIN32
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <process.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+
+MOONBIT_FFI_EXPORT
+int32_t moonbit_current_pid(void) {
+  return (int32_t)_getpid();
+}
+
+MOONBIT_FFI_EXPORT
+void moonbit_screen_kacha_exit(int32_t code) {
+  exit((int)code);
+}
+
+MOONBIT_FFI_EXPORT
+int32_t moonbit_clean_stale_frames(const char *dir, const char *prefix,
+                                    const char *suffix) {
+  if (dir == NULL || prefix == NULL || suffix == NULL) return -1;
+  char pattern[4096];
+  if (snprintf(pattern, sizeof(pattern), "%s/*", dir) >= (int)sizeof(pattern)) {
+    return -1;
+  }
+  WIN32_FIND_DATAA fd;
+  HANDLE h = FindFirstFileA(pattern, &fd);
+  if (h == INVALID_HANDLE_VALUE) return -1;
+  size_t plen = strlen(prefix);
+  size_t slen = strlen(suffix);
+  int32_t n = 0;
+  do {
+    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+    size_t len = strlen(fd.cFileName);
+    if (len < plen + slen) continue;
+    if (strncmp(fd.cFileName, prefix, plen) != 0) continue;
+    if (slen > 0 && strcmp(fd.cFileName + len - slen, suffix) != 0) continue;
+    char full[4096];
+    if ((size_t)snprintf(full, sizeof(full), "%s/%s", dir, fd.cFileName) >=
+        sizeof(full)) {
+      continue;
+    }
+    if (DeleteFileA(full)) n++;
+  } while (FindNextFileA(h, &fd));
+  FindClose(h);
+  return n;
+}
+
+MOONBIT_FFI_EXPORT
+int32_t moonbit_instance_lock(const char *dir) {
+  char path[4096];
+  int n = snprintf(path, sizeof(path), "%s/.instance-lock", dir);
+  if (n < 0 || (size_t)n >= sizeof(path)) return -1;
+  HANDLE h = CreateFileA(path, GENERIC_READ | GENERIC_WRITE,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                         OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (h == INVALID_HANDLE_VALUE) return -1;
+  OVERLAPPED ov;
+  memset(&ov, 0, sizeof(ov));
+  if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov)) {
+    CloseHandle(h);
+    return 0;
+  }
+  return 1;
+}
+
+MOONBIT_FFI_EXPORT
+int64_t moonbit_mtime_ns(const char *path) {
+  if (path == NULL || *path == '\0') return -1;
+  WIN32_FILE_ATTRIBUTE_DATA fad;
+  if (!GetFileAttributesExA(path, GetFileExInfoStandard, &fad)) return -1;
+  ULARGE_INTEGER ull;
+  ull.LowPart = fad.ftLastWriteTime.dwLowDateTime;
+  ull.HighPart = fad.ftLastWriteTime.dwHighDateTime;
+  /* Windows FILETIME epoch is 1601-01-01, Unix epoch is 1970-01-01 */
+  const uint64_t EPOCH_DIFF_100NS = 116444736000000000ULL;
+  if (ull.QuadPart < EPOCH_DIFF_100NS) return -1;
+  return (int64_t)((ull.QuadPart - EPOCH_DIFF_100NS) * 100ULL);
+}
+
+MOONBIT_FFI_EXPORT
+int32_t moonbit_pid_alive(int32_t pid) {
+  if (pid <= 0) return 0;
+  HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+  if (h == NULL) {
+    return GetLastError() == ERROR_ACCESS_DENIED ? 1 : 0;
+  }
+  DWORD code = 0;
+  BOOL ok = GetExitCodeProcess(h, &code);
+  CloseHandle(h);
+  return (ok && code == STILL_ACTIVE) ? 1 : 0;
+}
+
+MOONBIT_FFI_EXPORT
+int32_t moonbit_kill_term(int32_t pid) {
+  if (pid <= 0) return -EINVAL;
+  HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, (DWORD)pid);
+  if (h == NULL) return -EPERM;
+  BOOL ok = TerminateProcess(h, 1);
+  CloseHandle(h);
+  return ok ? 0 : -EPERM;
+}
+
+MOONBIT_FFI_EXPORT
+int32_t moonbit_cpu_count(void) {
+  SYSTEM_INFO si;
+  GetSystemInfo(&si);
+  return si.dwNumberOfProcessors > 0 ? (int32_t)si.dwNumberOfProcessors : 1;
+}
+
+#else
+
 #include <dirent.h>
 #include <stdio.h>
 #include <string.h>
@@ -132,3 +247,5 @@ int32_t moonbit_cpu_count(void) {
   long n = sysconf(_SC_NPROCESSORS_ONLN);
   return n > 0 ? (int32_t)n : 1;
 }
+
+#endif
