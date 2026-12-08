@@ -550,3 +550,16 @@ async test "失败原因：journal 查不到时退化成空串" {
   assert_eq(journal_tail(2147483000) catch { _ => "" }, "")
   assert_eq(spectacle_fail_msg(134, ""), "spectacle 退出码 134")
 }
+
+///|
+/// 从拉模式（比如熄屏期间 spectacle 失败）切回 PipeWire 时，要清掉残留的连续失败计数和报错。
+test "enable_pipewire 清掉拉模式残留失败计数与报错" {
+  let store = Store::new(shot="/tmp/ssmb-enable-pw-test.jpg")
+  store.record_fail("spectacle 失败")
+  assert_eq(store.fails_consecutive(), 1)
+  assert_eq(store.err(), "spectacle 失败")
+  assert_true(store.enable_pipewire(0))
+  store.pw_state.stream.disconnect()
+  assert_eq(store.fails_consecutive(), 0)
+  assert_eq(store.err(), "")
+}

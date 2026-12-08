@@ -1201,6 +1201,10 @@ pub fn Store::enable_pipewire(self : Store, node : Int32) -> Bool {
   }
   self.src = Pipewire
   self.pw_state.fails = 0
+  // 切回推模式时清掉拉模式留下的失败状态（比如熄屏期间 spectacle 的报错），
+  // 否则切回 PipeWire 后 pump 不再调 record_ok，/health 会一直留着旧 fails_consecutive > 0 导致托盘亮红灯。
+  self.consec_fails = 0
+  self.err = ""
   self.dead_rounds = 0
   eprintln("已切到 PipeWire 取帧，node=\{node}")
   true
