@@ -39,8 +39,14 @@ fn cursor_helper_alive() -> Bool {
 /// 这是判断「跟踪有没有生效」的唯一可靠依据。helper 活着、脚本编号拿到了，
 /// 都不代表 KWin 真的在往我们这儿送坐标。
 fn cursor_pos_fresh() -> Bool {
+  if !@util.is_linux() {
+    return false
+  }
   let pos = cursor_pos_path()
-  let text = capture("cat '\{pos}' 2>/dev/null", 64)
+  let text = match capture_whole(pos) {
+    Some(t) => t
+    None => return false
+  }
   if text.trim() == "" {
     return false
   }

@@ -41,24 +41,26 @@ fn record_error(action : String, detail : String) -> Unit {
     Some(p) => p
     None => return
   }
-  let stamp = capture("date '+%Y-%m-%d %H:%M:%S'", 64)
-  let when = stamp.trim().to_owned()
-  let head = "[\{when}] \{action}\n  \{detail}\n"
-  let old = capture("head -40 '\{path}' 2>/dev/null", 8192)
+  let head = "[\{@util.now_ms()}] \{action}\n  \{detail}\n"
+  let old = match capture_whole(path) {
+    Some(t) => t
+    None => ""
+  }
   let _ = write_file(path, head + old)
 }
 
 ///|
 /// 弹一个错误框，并先把这次失败记下来。
-///
-/// 对话框一律**异步**拉起：这里是同步的托盘主循环，同步等对话框关闭会把
-/// 图标刷新和所有菜单项一起冻住，用户读到一半就发现托盘死了。
-/// 所以不做「弹不出来就试下一个」，改成先用 `command -v` 问在不在，
-/// 在就直接拉起。
-///
-/// `code` 是给兜底网页用的短代号，`title/body` 是给人看的。
 pub fn alert(title : String, body : String, code : String) -> Unit {
   record_error(title, body)
+  if !@util.is_linux() {
+    match @dialog.show_error(body, title~) {
+      Ok(_) => return
+      Err(_) => ()
+    }
+    open_url("http://127.0.0.1:\{resolve_port(8930)}/ui/err?code=\{code}")
+    return
+  }
   if has("kdialog") {
     sh("kdialog --title '\{title}' --error '\{body}'")
     return
@@ -72,15 +74,16 @@ pub fn alert(title : String, body : String, code : String) -> Unit {
     return
   }
   // 最后兜底：让本机服务渲染一个固定文案的错误页
-  sh("xdg-open 'http://127.0.0.1:\{resolve_port(8930)}/ui/err?code=\{code}'")
+  open_url("http://127.0.0.1:\{resolve_port(8930)}/ui/err?code=\{code}")
 }
 
 ///|
 /// 普通提示框：告诉用户一件事，不写错误记录。
-///
-/// 和 `alert` 的区别是它不调用 `record_error`。用 `alert` 做说明会把
-/// 正常操作写进错误日志，之后排查真问题就被这些噪音埋了。
 pub fn inform(title : String, body : String) -> Unit {
+  if !@util.is_linux() {
+    let _ = @dialog.show_info(body, title~)
+    return
+  }
   if has("kdialog") {
     sh("kdialog --title '\{title}' --msgbox '\{body}'")
     return
@@ -96,10 +99,10 @@ pub fn inform(title : String, body : String) -> Unit {
 
 ///|
 /// 系统级（非 --user）有没有同名的 unit。
-///
-/// 有的话，托盘用 `systemctl --user` 是管不到它的：点击开机启动会静默无效，
-/// 用户只会觉得「点了没反应」。所以要先说清楚，让人自己用 sudo 处理。
 pub fn system_unit_conflict() -> Bool {
+  if !@util.is_linux() {
+    return false
+  }
   let out = capture(
     "systemctl list-unit-files 'screen-kacha*' --no-pager 2>/dev/null | grep -c screen-kacha",
     256,

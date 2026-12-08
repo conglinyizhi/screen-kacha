@@ -2,7 +2,8 @@ import {
   "moonbitlang/core/env",
   "conglinyizhi/screen-kacha/moonutil" @util,
   "moonbitlang/core/argparse",
-  "conglinyizhi/moonsni/src/tray" @sni,
+  "justjavac/tray" @systray,
+  "justjavac/dialog",
   "moonbitlang/core/encoding/utf8",
   "moonbitlang/core/json",
 }

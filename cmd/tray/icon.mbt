@@ -40,8 +40,15 @@ fn icon_color(x : Int32, y : Int32, lamp : Int32) -> Int32 {
 }
 
 ///|
+pub struct PixelIcon {
+  width : Int32
+  height : Int32
+  argb : Bytes
+}
+
+///|
 /// 按 22 网格放大到 size×size，输出 ARGB 字节流。
-pub fn render_icon(size : Int32, lamp : Int32) -> @sni.PixelIcon {
+pub fn render_icon(size : Int32, lamp : Int32) -> PixelIcon {
   let s = if size >= 22 { size / 22 } else { 1 }
   let buf : Array[Byte] = []
   for py in 0..<size {
@@ -53,12 +60,12 @@ pub fn render_icon(size : Int32, lamp : Int32) -> @sni.PixelIcon {
       buf.push((c & 0xFF).to_byte())
     }
   }
-  @sni.PixelIcon::make(size, size, Bytes::from_array(buf))
+  { width: size, height: size, argb: Bytes::from_array(buf), }
 }
 
 ///|
 /// 22 与 44 两个尺寸，KDE 按面板缩放自己挑。
-pub fn icons_for(health : String) -> Array[@sni.PixelIcon] {
+pub fn icons_for(health : String) -> Array[PixelIcon] {
   let lamp = lamp_color(health)
   [render_icon(22, lamp), render_icon(44, lamp)]
 }

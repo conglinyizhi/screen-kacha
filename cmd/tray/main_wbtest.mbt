@@ -42,8 +42,8 @@ test "config_key 与服务端规则一致" {
 test "写配置不留临时文件，内容完整" {
   let path = "/tmp/tray-cfg-test/access.conf"
   assert_true(write_file(path, "allow_lan = false\nallow_public = false\n"))
-  // 临时文件必须已经 rename 掉（capture_whole 读不到时给空串）
-  assert_eq(capture_whole("\{path}.tmp"), Some(""))
+  // 临时文件必须已经 rename 掉
+  assert_eq(capture_whole("\{path}.tmp"), None)
   // 内容要完整
   assert_eq(
     capture_whole(path),

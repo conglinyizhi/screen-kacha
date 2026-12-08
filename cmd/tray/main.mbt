@@ -18,6 +18,41 @@ extern "c" fn watch_stop() = "moonbit_screen_kacha_watch_stop"
 extern "c" fn should_stop() -> Int32 = "moonbit_screen_kacha_should_stop"
 
 ///|
+extern "c" fn sleep_ms(ms : Int32) -> Unit = "moonbit_screen_kacha_sleep_ms"
+
+///|
+#borrow(url)
+extern "c" fn open_url_raw(url : Bytes) -> Int32 = "moonbit_screen_kacha_open_url"
+
+///|
+#borrow(path, buf)
+extern "c" fn read_file_raw(path : Bytes, buf : Bytes, cap : Int32) -> Int32 = "moonbit_screen_kacha_read_file"
+
+///|
+#borrow(path, buf)
+extern "c" fn http_get_raw(
+  port : Int32,
+  path : Bytes,
+  buf : Bytes,
+  cap : Int32,
+) -> Int32 = "moonbit_screen_kacha_http_get"
+
+///|
+fn open_url(url : String) -> Unit {
+  open_url_raw(@util.cstr(url)) |> ignore
+}
+
+///|
+fn http_get(port : Int32, path : String, limit : Int32) -> String {
+  let buf = Bytes::makei(limit + 1, fn(_) { 0 })
+  let n = http_get_raw(port, @util.cstr(path), buf, limit + 1)
+  if n <= 0 {
+    return ""
+  }
+  @utf8.decode_lossy(buf[0:n])
+}
+
+///|
 /// 写配置文件。同步调用，托盘菜单里用。
 ///
 /// 走 `@util` 的原子写：主服务随时可能在读这个文件，读到半截会让
@@ -87,14 +122,11 @@ fn resolve_port(configured : Int32) -> Int32 {
 
 ///|
 /// 查一次健康状态，同时更新图标和悬停文案。
-///
-/// 两样都更新：原来只换图标，`health_state` 算出的那句说明被 `let (_icon, _say)`
-/// 直接丢掉，于是黄灯和红灯为什么亮，用户在托盘上看不出任何原因。
-fn poll_icon(t : @sni.Tray, base : String) -> Unit {
-  let body = capture("curl -s --max-time 2 '\{base}/health'", 2048)
+fn poll_icon(t : @systray.Tray, port : Int32) -> Unit {
+  let body = http_get(port, "/health", 2048)
   let st = judge_health(parse_health(body))
-  t.set_icon_name(st.icon)
-  t.set_title(st.title)
+  let _ = t.set_tooltip(st.title)
+  let _ = t.set_icon(Some(st.icon))
 }
 
 ///|
@@ -159,12 +191,15 @@ fn read_access() -> (Bool, Bool, Bool) {
 /// 把整个文件读进来。读不全返回 None，宁可不改，也不拿半截内容去写。
 fn capture_whole(path : String) -> String? {
   let limit = 65536
-  let out = capture("cat '\{path}' 2>/dev/null", limit)
-  // capture 填满缓冲说明可能被截断，这种内容不能信
-  if out.length() >= limit {
+  let buf = Bytes::makei(limit + 1, fn(_) { 0 })
+  let n = read_file_raw(@util.cstr(path), buf, limit + 1)
+  if n < 0 {
     return None
   }
-  Some(out)
+  if n == 0 {
+    return Some("")
+  }
+  Some(@utf8.decode_lossy(buf[0:n]))
 }
 
 ///|
@@ -181,7 +216,8 @@ fn write_access(lan : Bool, public : Bool, cgnat : Bool) -> Bool {
   }
   // 服务重启失败时，配置文件里已经是新值了，勾选却被回滚，
   // 两边相反，下次服务重启又突然生效。这里把写入也退回去。
-  if run_status("systemctl --user restart screen-kacha.service") != 0 {
+  if @util.is_linux() &&
+    run_status("systemctl --user restart screen-kacha.service") != 0 {
     match old {
       Some(t) => {
         let _ = write_file(access_path(), t)
@@ -467,226 +503,270 @@ fn main raise {
     exit_now(0)
   }
   let base = "http://127.0.0.1:\{port}"
-  let cfg = @sni.default_tray_config(
-    "screen-kacha", "screen-kacha 屏幕快照", "video-display",
-  )
-  let t = @sni.tray(cfg)
-  t.on("open", "打开 :\{port} 页面", fn(_) { sh("xdg-open '\{base}/'") })
-  |> ignore
-  t.separator()
-  let (lan_on, public_on, cgnat_on) = read_access()
-  let cb_lan = t.checkbox("allow_lan", "放行局域网请求", lan_on, fn(
-    item,
-  ) {
-    let (_, cur_public, cur_cgnat) = read_access()
-    if !write_access(item.checked(), cur_public, cur_cgnat) {
-      alert(
-        "访问控制设置失败", "写配置或重启服务失败了。可以检查 ~/.config/screen-kacha/ 是否可写，或用 journalctl --user -xe 看原因。",
-        "access",
-      )
-      item.set_checked(!item.checked())
+  let t = match
+    @systray.create(
+      identifier="screen-kacha",
+      icon=Some("video-display"),
+      tooltip="screen-kacha 屏幕快照",
+    ) {
+    Ok(tr) => tr
+    Err(e) => {
+      eprintln("托盘初始化失败：\{e}")
+      exit_now(1)
+      return
     }
-  })
-  let cb_public = t.checkbox(
-    "allow_public",
-    "[危险] 放行非局域网请求",
-    public_on,
-    fn(item) {
-      let (cur_lan, _, cur_cgnat) = read_access()
-      if !write_access(cur_lan, item.checked(), cur_cgnat) {
-        alert(
-          "访问控制设置失败", "写配置或重启服务失败了。可以检查 ~/.config/screen-kacha/ 是否可写，或用 journalctl --user -xe 看原因。",
-          "access",
-        )
-        item.set_checked(!item.checked())
-      }
-    },
-  )
-  // 额外豁免：把 100.64/10 也算局域网。
-  //
-  // 这一段不属于 RFC1918，公网上确实分配过，所以默认关着。
-  // Tailscale、内网穿透这些工具会把流量落在 100.64.x.x，用户遇到
-  // 「明明在同一张网里却 403」时才需要它。开启时给一段说明，
-  // 让人知道刚才放宽了什么，而不是点完不知道发生了什么。
-  let cb_cgnat = t.checkbox(
-    "allow_cgnat",
-    "额外豁免 100.64/10（内网穿透）",
-    cgnat_on,
-    fn(item) {
-      let (cur_lan, cur_public, _) = read_access()
-      let on = item.checked()
-      if !write_access(cur_lan, cur_public, on) {
-        alert(
-          "访问控制设置失败", "写配置或重启服务失败了。可以检查 ~/.config/screen-kacha/ 是否可写，或用 journalctl --user -xe 看原因。",
-          "access",
-        )
-        item.set_checked(!on)
-        return
-      }
-      if on {
-        inform(
-          "已放宽 100.64/10", "运营商级 NAT 段现在也算局域网，和「放行局域网请求」用同一个开关。\n\nTailscale、内网穿透这类工具常把地址落在这里。如果你的穿透地址不是这段，用不到这个选项，建议关掉。",
-        )
-      }
-    },
-  )
-  let cb_boot = t.checkbox(
-    "boot",
-    "开机启动（使用 systemd）",
-    boot_enabled(),
-    fn(item) {
-      if system_unit_conflict() {
-        alert(
-          "无法用托盘管理开机启动", "检测到系统级（非 --user）的同名 systemd unit。\n托盘只能用 systemctl --user 管理用户级 unit，对系统级无效。\n\n请自行用 sudo systemctl disable screen-kacha 处理，或先删掉系统级 unit。",
-          "sysunit",
-        )
-        // 勾选状态以真实状态为准，避免看起来像生效了
-        item.set_checked(!item.checked())
-        return
-      }
-      let on = item.checked()
-      if !set_boot(on) {
-        alert(
-          "开机启动设置失败", "调用 systemctl 失败了。可以用 journalctl --user -xe 看看具体原因。",
-          "boot",
-        )
-        item.set_checked(!on)
-        return
-      }
-    },
-  )
-  let _ = (cb_lan, cb_public, cb_cgnat, cb_boot)
-  t.separator()
-  // 光标跟踪：临时挂一个 KWin 脚本 + 一个收坐标的小进程，勾掉就全撤
-  let cb_cursor = t.checkbox(
-    "cursor_track",
-    "在截图里标出鼠标位置",
-    cursor_pos_fresh(),
-    fn(item) {
-      if item.checked() {
-        if !cursor_tracking_on(helper) {
-          alert(
-            "开不了鼠标坐标跟踪", "挂载 KWin 脚本或等坐标失败。可能的原因：KWin 的 Scripting 接口没响应、脚本文件写不进去、坐标进程抢不到 D-Bus 名字。用 journalctl --user -u screen-kacha-tray 能看到托盘这边的动作。",
-            "cursor",
-          )
-          item.set_checked(false)
-        }
-      } else {
+  }
+  let (init_lan, init_public, init_cgnat) = read_access()
+  let mut lan_on = init_lan
+  let mut public_on = init_public
+  let mut cgnat_on = init_cgnat
+  let mut boot_on = if @util.is_linux() { boot_enabled() } else { false }
+  let mut cursor_on = if @util.is_linux() { cursor_pos_fresh() } else { false }
+  let has_kwrite = if @util.is_linux() { has("kwriteconfig6") } else { false }
+  let mut dnd_off = if @util.is_linux() {
+    !dnd_on_screen_share()
+  } else {
+    false
+  }
+  let build_menu = fn() -> Array[@systray.TrayMenuItem] {
+    let items : Array[@systray.TrayMenuItem] = [
+      @systray.TrayMenuItem::normal(id="open", label="打开 :\{port} 页面"),
+      @systray.TrayMenuItem::separator(),
+      @systray.TrayMenuItem::checkbox(
+        id="allow_lan",
+        label="放行局域网请求",
+        checked=lan_on,
+      ),
+      @systray.TrayMenuItem::checkbox(
+        id="allow_public",
+        label="[危险] 放行非局域网请求",
+        checked=public_on,
+      ),
+      @systray.TrayMenuItem::checkbox(
+        id="allow_cgnat",
+        label="额外豁免 100.64/10（内网穿透）",
+        checked=cgnat_on,
+      ),
+    ]
+    if @util.is_linux() {
+      items.push(
+        @systray.TrayMenuItem::checkbox(
+          id="boot",
+          label="开机启动（使用 systemd）",
+          checked=boot_on,
+        ),
+      )
+      items.push(@systray.TrayMenuItem::separator())
+      items.push(
+        @systray.TrayMenuItem::checkbox(
+          id="cursor_track",
+          label="在截图里标出鼠标位置",
+          checked=cursor_on,
+        ),
+      )
+      items.push(
+        @systray.TrayMenuItem::checkbox(
+          id="dnd_screen_share",
+          label=if has_kwrite {
+            "共享屏幕时不进勿扰模式"
+          } else {
+            "共享屏幕时不进勿扰模式（这台机器上没有 kwriteconfig6）"
+          },
+          checked=dnd_off,
+          enabled=has_kwrite,
+        ),
+      )
+      items.push(@systray.TrayMenuItem::separator())
+      items.push(
+        @systray.TrayMenuItem::normal(
+          id="reauth",
+          label="重新授权屏幕共享…",
+        ),
+      )
+      items.push(
+        @systray.TrayMenuItem::normal(id="restart", label="重启服务"),
+      )
+    }
+    items.push(@systray.TrayMenuItem::separator())
+    items.push(
+      @systray.TrayMenuItem::normal(
+        id="quit",
+        label="停止服务并退出托盘",
+      ),
+    )
+    items
+  }
+  let sync_menu = fn() { let _ = t.set_menu(build_menu()) }
+  sync_menu()
+  match t.show() {
+    Ok(_) => ()
+    Err(e) => {
+      eprintln("托盘显示失败：\{e}")
+      t.destroy()
+      exit_now(1)
+      return
+    }
+  }
+  watch_stop()
+  write_tray_owner()
+  let mut running = true
+  let mut last_poll = 0L
+  while running {
+    if should_stop() != 0 {
+      if @util.is_linux() {
         cursor_tracking_off()
       }
-    },
-  )
-  let _ = cb_cursor
-  // 共享屏幕时 Plasma 会自动进勿扰模式。这不是本项目开的：portal 每建一个
-  // ScreenCast 会话就挂一个通知抑制，Plasma 读的是 plasmanotifyrc 里
-  // `[DoNotDisturb] WhenScreenSharing`，默认 true。
-  //
-  // 勾选 = 不要这个行为（把那一项写成 false），不勾 = 交回 Plasma 的默认值。
-  // 反着表达（勾上 = 保留默认）会让「勾」同时表示两件相反的事，所以按
-  // 「勾 = 阻止勿扰」组织，也就是勾 = 配置里的 false。
-  let dnd_item = t.checkbox(
-    "dnd_screen_share",
-    "共享屏幕时不进勿扰模式",
-    !dnd_on_screen_share(),
-    fn(item) {
-      // 勾上就是不要勿扰，所以写进去的 Plasma 值是勾选状态的反面
-      if !write_dnd_on_screen_share(!item.checked()) {
-        item.set_checked(!item.checked())
-        alert(
-          "改不了勿扰设置", "写 plasmanotifyrc 失败了：可能是这台机器上没有 kwriteconfig6（比如不是 KDE 桌面），或者 ~/.config/plasmanotifyrc 写不进去。\n\n托盘这边具体报了什么，可以用 journalctl --user -u screen-kacha-tray 看。",
-          "dnd",
-        )
-        return
+      remove_tray_owner()
+      t.destroy()
+      exit_now(0)
+    }
+    match t.pump(blocking=false) {
+      Ok(true) => ()
+      Ok(false) => {
+        running = false
+        continue
       }
-      // 写成功了才重建会话：这一步会让截图断十几秒，失败时不该白断
-      restart_portal_session()
-    },
-  )
-  // 没有 kconfig 工具（非 KDE 桌面）时置灰。菜单项留在原地，用户知道有这回事；
-  // 判据是 PATH 里有没有 kwriteconfig6 —— 写这一项全靠它，没有它就没什么可点的。
-  // 置灰而不是点了报错：这类机器上用户本来就不该被一个对话框拦住。
-  //
-  // 置灰只挡住「点」这一层，菜单分发本身不看 enabled。真有事件漏进来也不怕：
-  // 写会失败，上面那条回滚 + alert 兜着。
-  if !has("kwriteconfig6") {
-    dnd_item.set_enabled(false)
-    dnd_item.set_title(
-      "共享屏幕时不进勿扰模式（这台机器上没有 kwriteconfig6）",
-    )
-  }
-  t.separator()
-  // 授权框选错了屏幕的唯一出路：portal 记着上次的选择，只有清掉记录才会重新问
-  t.on("reauth", "重新授权屏幕共享…", fn(_) {
-    if reauthorize_portal() {
-      inform(
-        "已经重新发起授权", "系统会弹出屏幕共享的授权框，选要共享的那块屏幕或虚拟屏幕就行。\n\n没弹的话检查 screen-kacha-portal-loop 进程在不在（journalctl --user -b | grep portal 也能看到它报什么）。",
-      )
-    } else {
-      alert(
-        "重新授权失败", "清不掉旧的授权记录，或者重启服务失败。可以手动执行：\nrm -f ~/.local/state/screen-kacha/portal.token\nsystemctl --user restart screen-kacha",
-        "portal",
-      )
+      Err(e) => {
+        eprintln("托盘事件循环出错：\{e}")
+        running = false
+        continue
+      }
     }
-  })
-  |> ignore
-  t.on("restart", "重启服务", fn(_) {
-    if !restart_service() {
-      alert(
-        "重启服务失败", "systemctl 调用返回了非零退出码。可以用 systemctl --user status screen-kacha 看看状态。",
-        "service",
-      )
-    }
-  })
-  |> ignore
-  t.separator()
-  // 左键点图标直接开页面
-  t.on_click(fn(_x, _y) { sh("xdg-open '\{base}/'") })
-  // 文案要如实：这一下不只是把图标从托盘上拿掉，服务也会一起停。
-  // 旧文案「退出托盘（直到下次开机）」想说的是「systemd 会把我拉回来」，
-  // 现在靠显式 stop 解决了那个问题，那句话就成了半句谎话。
-  t.on("quit", "停止服务并退出托盘", fn(_) {
-    quit_and_stop_units()
-    exit_now(0)
-  })
-  |> ignore
-  // systemd 重启（SIGTERM）不会走菜单的退出口，这里把收摊补上。
-  // 不补的话：KWin 脚本还挂着、helper 还占着 D-Bus 名字，
-  // 每重启一次托盘就多留一份，下次勾选会直接复用这个僵尸。
-  //
-  // 这条路只许收本地的东西，绝不许停 unit。SIGTERM 不只有「用户要停」这一种
-  // 来源：systemd 重启托盘、崩溃后自动拉起、`systemctl restart`，全都落到这里。
-  // 在这儿停服务的话，任何一次托盘重启都会顺手把服务带走 —— 服务本来跑得好好的，
-  // 用户也没点退出，屏幕就黑了。
-  watch_stop()
-  // 先写一次心跳再进循环：服务那边看到 tray.owner 就知道有个托盘在跑，
-  // 不用干等第一个 tick。之后每 5 秒跟 tick 一起重写。
-  write_tray_owner()
-  // 每 2 秒做两件事：查一次健康状态换图标，写一次心跳让服务知道我们还活着。
-  //
-  // 原来是 5 秒。服务自己重启只要不到一秒就能重新出帧（portal 会话靠
-  // restore_token 静默恢复），可图标是轮询出来的，最坏要等满一个周期才变。
-  // 用户看到的就是「已经好了，图标还黄着」——等待感全来自这一跳。
-  // 一次 curl 打的是本机环回，2 秒一次的开销可以忽略。
-  match
-    t.run_with_tick(
-      fn() {
-        if should_stop() != 0 {
-          cursor_tracking_off()
-          remove_tray_owner()
+    for ev in t.drain_events() {
+      match ev {
+        Click => open_url("\{base}/")
+        RightClick | DoubleClick => ()
+        MenuItemClick("open") => open_url("\{base}/")
+        MenuItemClick("allow_lan") => {
+          let next = !lan_on
+          let (_, cur_public, cur_cgnat) = read_access()
+          if write_access(next, cur_public, cur_cgnat) {
+            lan_on = next
+          } else {
+            alert(
+              "访问控制设置失败", "写配置或重启服务失败了。可以检查配置目录是否可写。",
+              "access",
+            )
+          }
+          sync_menu()
+        }
+        MenuItemClick("allow_public") => {
+          let next = !public_on
+          let (cur_lan, _, cur_cgnat) = read_access()
+          if write_access(cur_lan, next, cur_cgnat) {
+            public_on = next
+          } else {
+            alert(
+              "访问控制设置失败", "写配置或重启服务失败了。可以检查配置目录是否可写。",
+              "access",
+            )
+          }
+          sync_menu()
+        }
+        MenuItemClick("allow_cgnat") => {
+          let next = !cgnat_on
+          let (cur_lan, cur_public, _) = read_access()
+          if write_access(cur_lan, cur_public, next) {
+            cgnat_on = next
+            if next {
+              inform(
+                "已放宽 100.64/10", "运营商级 NAT 段现在也算局域网，和「放行局域网请求」用同一个开关。\n\nTailscale、内网穿透这类工具常把地址落在这里。如果你的穿透地址不是这段，用不到这个选项，建议关掉。",
+              )
+            }
+          } else {
+            alert(
+              "访问控制设置失败", "写配置或重启服务失败了。可以检查配置目录是否可写。",
+              "access",
+            )
+          }
+          sync_menu()
+        }
+        MenuItemClick("boot") =>
+          if system_unit_conflict() {
+            alert(
+              "无法用托盘管理开机启动", "检测到系统级（非 --user）的同名 systemd unit。\n托盘只能用 systemctl --user 管理用户级 unit，对系统级无效。\n\n请自行用 sudo systemctl disable screen-kacha 处理，或先删掉系统级 unit。",
+              "sysunit",
+            )
+          } else {
+            let next = !boot_on
+            if set_boot(next) {
+              boot_on = next
+            } else {
+              alert(
+                "开机启动设置失败", "调用 systemctl 失败了。可以用 journalctl --user -xe 看看具体原因。",
+                "boot",
+              )
+            }
+            sync_menu()
+          }
+        MenuItemClick("cursor_track") => {
+          let next = !cursor_on
+          if next {
+            if cursor_tracking_on(helper) {
+              cursor_on = true
+            } else {
+              alert(
+                "开不了鼠标坐标跟踪", "挂载 KWin 脚本或等坐标失败。可能的原因：KWin 的 Scripting 接口没响应、脚本文件写不进去、坐标进程抢不到 D-Bus 名字。",
+                "cursor",
+              )
+            }
+          } else {
+            cursor_tracking_off()
+            cursor_on = false
+          }
+          sync_menu()
+        }
+        MenuItemClick("dnd_screen_share") => {
+          let next = !dnd_off
+          if !write_dnd_on_screen_share(!next) {
+            alert(
+              "改不了勿扰设置", "写 plasmanotifyrc 失败了：可能是这台机器上没有 kwriteconfig6，或者 ~/.config/plasmanotifyrc 写不进去。",
+              "dnd",
+            )
+          } else {
+            dnd_off = next
+            restart_portal_session()
+          }
+          sync_menu()
+        }
+        MenuItemClick("reauth") =>
+          if reauthorize_portal() {
+            inform(
+              "已经重新发起授权", "系统会弹出屏幕共享的授权框，选要共享的那块屏幕或虚拟屏幕就行。",
+            )
+          } else {
+            alert(
+              "重新授权失败", "清不掉旧的授权记录，或者重启服务失败。",
+              "portal",
+            )
+          }
+        MenuItemClick("restart") =>
+          if !restart_service() {
+            alert(
+              "重启服务失败", "systemctl 调用返回了非零退出码。可以用 systemctl --user status screen-kacha 看看状态。",
+              "service",
+            )
+          }
+        MenuItemClick("quit") => {
+          if @util.is_linux() {
+            quit_and_stop_units()
+          } else {
+            remove_tray_owner()
+          }
+          t.destroy()
           exit_now(0)
         }
-        poll_icon(t, base)
-        // 心跳跟着同一个 tick 走：托盘活着但服务死了的时候，
-        // 这里写下的时间戳就是「最后一次活着」的证据
-        write_tray_owner()
-      },
-      2000,
-    ) {
-    Ok(_) => eprintln("托盘事件循环已结束")
-    Err(code) => eprintln("托盘启动失败，错误码 \{code}")
+        MenuItemClick(_) => ()
+      }
+    }
+    let now = @util.now_ms()
+    if last_poll == 0L || now - last_poll >= 2000L {
+      last_poll = now
+      poll_icon(t, port)
+      write_tray_owner()
+    }
+    sleep_ms(50)
   }
-  // 循环自己结束（信号把 poll 打断、启动就失败）时也把心跳记录带走：
-  // 留着它，服务过十几秒就会对一个早就退出的托盘做一次「清理」，
-  // 日志里多一条假警报。
   remove_tray_owner()
+  t.destroy()
 }
