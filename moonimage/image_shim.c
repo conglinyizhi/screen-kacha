@@ -99,7 +99,16 @@ static int img_load(void) {
   static const char *const png_names[]  = { "libpng16.dll", "libpng.dll", NULL };
   static const char *const webp_names[] = { "libwebp.dll", "webp.dll", NULL };
 #elif defined(__APPLE__)
-  static const char *const jpeg_names[] = { "libjpeg.dylib", "/opt/homebrew/lib/libjpeg.dylib", "/usr/local/lib/libjpeg.dylib", NULL };
+  static const char *const jpeg_names[] = {
+    "libjpeg.dylib",
+    "/opt/homebrew/opt/jpeg-turbo/lib/libjpeg.dylib",
+    "/opt/homebrew/opt/jpeg/lib/libjpeg.dylib",
+    "/opt/homebrew/lib/libjpeg.dylib",
+    "/usr/local/opt/jpeg-turbo/lib/libjpeg.dylib",
+    "/usr/local/opt/jpeg/lib/libjpeg.dylib",
+    "/usr/local/lib/libjpeg.dylib",
+    NULL
+  };
   static const char *const png_names[]  = { "libpng.dylib", "libpng16.dylib", "/opt/homebrew/lib/libpng.dylib", "/usr/local/lib/libpng.dylib", NULL };
   static const char *const webp_names[] = { "libwebp.dylib", "/opt/homebrew/lib/libwebp.dylib", "/usr/local/lib/libwebp.dylib", NULL };
 #else

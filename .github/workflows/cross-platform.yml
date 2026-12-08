@@ -54,8 +54,9 @@ jobs:
       - name: Install macOS deps
         if: runner.os == 'macOS'
         run: |
-          brew install jpeg webp libpng
-          echo "CPATH=$(brew --prefix)/include" >> "$GITHUB_ENV"
+          brew install jpeg-turbo webp libpng
+          echo "CPATH=$(brew --prefix jpeg-turbo)/include:$(brew --prefix)/include" >> "$GITHUB_ENV"
+          echo "DYLD_FALLBACK_LIBRARY_PATH=$(brew --prefix jpeg-turbo)/lib:$(brew --prefix)/lib:/usr/local/lib:/usr/lib" >> "$GITHUB_ENV"
 
       - name: Install Windows deps (vcpkg)
         if: runner.os == 'Windows'

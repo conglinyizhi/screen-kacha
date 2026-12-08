@@ -209,8 +209,13 @@ int64_t moonbit_mtime_ns(const char *path) {
   if (path == NULL || *path == '\0') return -1;
   struct stat st;
   if (stat(path, &st) != 0) return -1;
+#ifdef __APPLE__
+  return (int64_t)st.st_mtimespec.tv_sec * 1000000000LL +
+         (int64_t)st.st_mtimespec.tv_nsec;
+#else
   return (int64_t)st.st_mtim.tv_sec * 1000000000LL +
          (int64_t)st.st_mtim.tv_nsec;
+#endif
 }
 
 /* 这个 pid 还在不在（kill -0）。返回 1 在、0 不在。
