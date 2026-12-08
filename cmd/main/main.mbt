@@ -254,7 +254,8 @@ async fn portal_bg(store : @store.Store, shm : String) -> Unit {
     eprintln(
       "后台尝试通过 portal 获取屏幕流（第 \{round + 1} 次）",
     )
-    match @store.acquire_portal_node(shm) {
+    let force = round > 0
+    match @store.acquire_portal_node(shm, force~) {
       Some(id) => store.enable_pipewire(id) |> ignore
       None => eprintln("portal 这次没给出 node")
     }

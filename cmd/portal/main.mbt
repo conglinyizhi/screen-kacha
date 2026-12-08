@@ -136,9 +136,12 @@ fn wait_response(conn : @dbus.Connection) -> (Int32, Bytes)? {
       None => continue
     }
     if m.msg_type == 4 {
-      let body = m.body
-      let rest = Bytes::makei(body.length() - 4, fn(i) { body[4 + i] })
-      return Some((u32_at(body, 0), rest))
+      let hdr = @dbus.parse_header_fields(raw)
+      if hdr.member == Some("Response") {
+        let body = m.body
+        let rest = Bytes::makei(body.length() - 4, fn(i) { body[4 + i] })
+        return Some((u32_at(body, 0), rest))
+      }
     }
   }
   None
@@ -218,7 +221,8 @@ async fn main {
       return
     }
   }
-  // 订阅 Response 信号
+  // 订阅 Response 信号与 Session.Closed 信号（息屏/外设热插拔/compositor 重建流时
+  // portal 会发 Closed 信号通知会话已废掉，没订阅的话助手会拿着死会话一直睡下去）
   let e = @dbus.Encoder::new()
   e.string(
     "type='signal',interface='org.freedesktop.portal.Request',member='Response'",
@@ -233,6 +237,24 @@ async fn main {
       e.finish(),
       "s",
       10,
+    ) {
+    Ok(_) => ()
+    Err(_) => ()
+  }
+  let e2 = @dbus.Encoder::new()
+  e2.string(
+    "type='signal',interface='org.freedesktop.portal.Session',member='Closed'",
+  )
+  match
+    @dbus.call(
+      conn,
+      "org.freedesktop.DBus",
+      "/org/freedesktop/DBus",
+      "org.freedesktop.DBus",
+      "AddMatch",
+      e2.finish(),
+      "s",
+      15,
     ) {
     Ok(_) => ()
     Err(_) => ()
@@ -385,17 +407,53 @@ async fn main {
         eprintln("portal: node 写入失败（errno \{-rc}）")
         return
       }
+      // 保持会话的同时监听 D-Bus 信号（Closed / 总线断开）。
+      // 息屏或显示输出被移除时，portal 会关闭当前 ScreenCast Session 并发出
+      // org.freedesktop.portal.Session.Closed；若不监听，本进程会一直睡着，
+      // 导致主服务反复重连早已失效的旧 node，直到手动重启助手才能恢复。
       eprintln("portal: node=\{id}，会话保持中")
-      // 一直睡着，直到进程被外部干掉（systemd 停服务、用户注销、机器关机）。
-      //
-      // 这里原来是 `for k = 0; k < 86400` —— 正好 24 小时，睡满就正常返回、
-      // 退出码 0。后果非常隐蔽：服务跑一天后 node 静默消失，因为退出码是 0，
-      // systemd 的 Restart=on-failure 不会拉起它；而 portal.node 文件还留着
-      // 旧 id，主服务照用不误 → 「开机好好的，跑一天截图就永久坏掉」。
-      // 用「睡 N 次」来表达「永远挂着」，本身就是个坑。
-      for ;; {
-        @async.sleep(3600000)
+      watch_session_close(conn, session)
+    }
+  }
+}
+
+///|
+/// 判断 D-Bus 消息是不是当前会话的 Session.Closed 信号。
+fn is_session_closed_msg(
+  raw : Bytes,
+  m : @dbus.Message,
+  session : String,
+) -> Bool {
+  if m.msg_type != 4 {
+    return false
+  }
+  let hdr = @dbus.parse_header_fields(raw)
+  hdr.member == Some("Closed") &&
+  hdr.interface == Some("org.freedesktop.portal.Session") &&
+  (hdr.path == Some(session) || hdr.path is None)
+}
+
+///|
+/// 挂住会话并等待关闭信号或总线断开。
+fn watch_session_close(conn : @dbus.Connection, session : String) -> Unit {
+  for ;; {
+    if !conn.wait_readable(5000) {
+      continue
+    }
+    let raw = match @dbus.recv_message(conn) {
+      Ok(r) => r
+      Err(_) => {
+        eprintln("portal: 会话总线已断开，退出重连")
+        return
       }
+    }
+    match @dbus.parse_message(raw) {
+      Some(m) =>
+        if is_session_closed_msg(raw, m, session) {
+          eprintln("portal: 会话被关闭（\{session}），退出重连")
+          return
+        }
+      None => ()
     }
   }
 }
