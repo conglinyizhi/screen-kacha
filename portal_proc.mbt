@@ -156,7 +156,9 @@ pub async fn acquire_portal_node(dir : String, force~ : Bool = false) -> Int32? 
     return None
   }
 
-  // 真的没人管：自己拉一个
+  // 真的没人管：自己拉一个。
+  // 优先拉起 `screen-kacha-portal-loop`（如果存在），保持会话断线自动重连；
+  // 找不到 loop 时退回直接拉 `screen-kacha-portal`。
   match paths.state_dir {
     Some(state_dir) => {
       let _ = Some(@fs.mkdir(state_dir, permission=0o700, recursive=true)) catch {
@@ -169,8 +171,19 @@ pub async fn acquire_portal_node(dir : String, force~ : Bool = false) -> Int32? 
     Some(h) => "\{h}/.local/bin/screen-kacha-portal"
     None => "screen-kacha-portal"
   }
-  let spawned = Some(@process.spawn_orphan(bin, ["--out", out, "--token", tok])) catch {
-    _ => None
+  let loop_bin = match @env.get_env_var("HOME") {
+    Some(h) => "\{h}/.local/bin/screen-kacha-portal-loop"
+    None => "screen-kacha-portal-loop"
+  }
+  let has_loop = @fs.exists(loop_bin) catch { _ => false }
+  let spawned = if has_loop {
+    Some(@process.spawn_orphan(loop_bin, [])) catch {
+      _ => None
+    }
+  } else {
+    Some(@process.spawn_orphan(bin, ["--out", out, "--token", tok])) catch {
+      _ => None
+    }
   }
   match spawned {
     None => {

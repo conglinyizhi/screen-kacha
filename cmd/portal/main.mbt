@@ -186,6 +186,31 @@ async fn read_token(path : String) -> String {
 }
 
 ///|
+extern "c" fn has_active_output_raw() -> Int32 = "moonbit_portal_has_active_output"
+
+///|
+extern "c" fn sleep_ms_raw(ms : Int32) -> Unit = "moonbit_portal_sleep_ms"
+
+///|
+/// 等到至少有一块亮着的显示输出再向 portal 要屏幕流。
+/// 熄屏期间所有 DRM 输出都是 disabled / dpms Off，此时发起 Start 会让
+/// xdg-desktop-portal-kde 弹出没有屏幕可选的空白授权框，且破坏 restore_token。
+fn wait_for_active_output() -> Unit {
+  if has_active_output_raw() != 0 {
+    return
+  }
+  eprintln(
+    "portal: 当前没有活跃显示输出（熄屏中），等待亮屏后再建会话",
+  )
+  while has_active_output_raw() == 0 {
+    sleep_ms_raw(1000)
+  }
+  // 刚亮屏时 compositor 重建输出与 KWin 管线需要几百毫秒
+  sleep_ms_raw(1000)
+  eprintln("portal: 检测到显示输出恢复，开始建立屏幕流会话")
+}
+
+///|
 async fn main {
   let args = @env.args()
   let mut out_path = ""
@@ -206,6 +231,7 @@ async fn main {
     eprintln("portal: 缺少 --out")
     return
   }
+  wait_for_active_output()
 
   let conn = match @dbus.connect_bus() {
     Ok(c) => c
