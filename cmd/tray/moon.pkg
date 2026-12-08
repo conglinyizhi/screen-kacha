@@ -3,7 +3,7 @@ import {
   "conglinyizhi/screen-kacha/moonutil" @util,
   "moonbitlang/core/argparse",
   "justjavac/tray" @systray,
-  "justjavac/dialog",
+  "moonbit-community/auto_launch" @autolaunch,
   "moonbitlang/core/encoding/utf8",
   "moonbitlang/core/json",
 }

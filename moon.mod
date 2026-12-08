@@ -41,4 +41,5 @@ import {
   "justjavac/screenshots@0.1.2",
   "justjavac/tray@0.1.10",
   "justjavac/dialog@0.1.4",
+  "moonbit-community/auto_launch@0.1.14",
 }

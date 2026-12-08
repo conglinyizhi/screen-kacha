@@ -144,6 +144,115 @@ int32_t moonbit_screen_kacha_http_get(int32_t port, const char *path, uint8_t *b
   return total;
 }
 
+
+/* 子进程管理（Win32）：托盘负责拉起并看管同目录下的 screen-kacha.exe。 */
+static HANDLE g_svc_proc = NULL;
+static int32_t g_svc_pid = 0;
+
+MOONBIT_FFI_EXPORT
+int32_t moonbit_screen_kacha_sibling_exe(uint8_t *buf, int32_t cap) {
+  if (!buf || cap <= 0) return -1;
+  wchar_t self_w[4096];
+  DWORD n = GetModuleFileNameW(NULL, self_w, 4096);
+  if (n == 0 || n >= 4096) return -1;
+  wchar_t *slash = wcsrchr(self_w, L'\\');
+  if (!slash) return -1;
+  *(slash + 1) = L'\0';
+  wchar_t target_w[4096];
+  _snwprintf(target_w, 4096, L"%sscreen-kacha.exe", self_w);
+  int u = WideCharToMultiByte(CP_UTF8, 0, target_w, -1, (char *)buf, cap, NULL, NULL);
+  return (u > 0) ? (u - 1) : -1;
+}
+
+MOONBIT_FFI_EXPORT
+int32_t moonbit_screen_kacha_spawn_service(const char *exe, int32_t port) {
+  if (!exe || !*exe || port <= 0) return -1;
+  if (g_svc_proc != NULL) {
+    DWORD code = 0;
+    if (GetExitCodeProcess(g_svc_proc, &code) && code == STILL_ACTIVE) {
+      return g_svc_pid;
+    }
+    CloseHandle(g_svc_proc);
+    g_svc_proc = NULL;
+    g_svc_pid = 0;
+  }
+  wchar_t *wexe = utf8_to_wide(exe);
+  if (!wexe) return -1;
+  wchar_t cmdline[4096];
+  _snwprintf(cmdline, 4096, L"\"%s\" --port %d", wexe, (int)port);
+  free(wexe);
+  STARTUPINFOW si;
+  PROCESS_INFORMATION pi;
+  memset(&si, 0, sizeof(si));
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESHOWWINDOW;
+  si.wShowWindow = SW_HIDE;
+  memset(&pi, 0, sizeof(pi));
+  if (!CreateProcessW(NULL, cmdline, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+    return -1;
+  }
+  CloseHandle(pi.hThread);
+  g_svc_proc = pi.hProcess;
+  g_svc_pid = (int32_t)pi.dwProcessId;
+  return g_svc_pid;
+}
+
+MOONBIT_FFI_EXPORT
+int32_t moonbit_screen_kacha_stop_service(void) {
+  if (g_svc_proc == NULL) return 0;
+  DWORD code = 0;
+  if (GetExitCodeProcess(g_svc_proc, &code) && code == STILL_ACTIVE) {
+    TerminateProcess(g_svc_proc, 0);
+    WaitForSingleObject(g_svc_proc, 2000);
+  }
+  CloseHandle(g_svc_proc);
+  g_svc_proc = NULL;
+  g_svc_pid = 0;
+  return 0;
+}
+
+MOONBIT_FFI_EXPORT
+int32_t moonbit_screen_kacha_service_alive(void) {
+  if (g_svc_proc == NULL) return 0;
+  DWORD code = 0;
+  if (GetExitCodeProcess(g_svc_proc, &code) && code == STILL_ACTIVE) return 1;
+  return 0;
+}
+
+/* 后台线程弹 MessageBoxW，不阻塞托盘主循环。 */
+typedef struct {
+  wchar_t *title;
+  wchar_t *body;
+  UINT flags;
+} msgbox_args_t;
+
+static DWORD WINAPI msgbox_thread(LPVOID param) {
+  msgbox_args_t *a = (msgbox_args_t *)param;
+  if (a) {
+    MessageBoxW(NULL, a->body ? a->body : L"", a->title ? a->title : L"", a->flags);
+    free(a->title);
+    free(a->body);
+    free(a);
+  }
+  return 0;
+}
+
+MOONBIT_FFI_EXPORT
+void moonbit_screen_kacha_async_dialog(const char *title, const char *body, int32_t is_error) {
+  msgbox_args_t *a = (msgbox_args_t *)calloc(1, sizeof(msgbox_args_t));
+  if (!a) return;
+  a->title = utf8_to_wide(title ? title : "");
+  a->body = utf8_to_wide(body ? body : "");
+  a->flags = (is_error ? MB_ICONERROR : MB_ICONINFORMATION) | MB_OK | MB_SETFOREGROUND;
+  HANDLE th = CreateThread(NULL, 0, msgbox_thread, a, 0, NULL);
+  if (th) {
+    CloseHandle(th);
+  } else {
+    free(a->title);
+    free(a->body);
+    free(a);
+  }
+}
 #else
 
 #include <fcntl.h>
@@ -298,4 +407,110 @@ int32_t moonbit_screen_kacha_http_get(int32_t port, const char *path, uint8_t *b
   return blen;
 }
 
+
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+#include <limits.h>
+#include <sys/wait.h>
+
+static pid_t g_svc_pid = 0;
+
+MOONBIT_FFI_EXPORT
+int32_t moonbit_screen_kacha_sibling_exe(uint8_t *buf, int32_t cap) {
+  if (!buf || cap <= 0) return -1;
+  char self[PATH_MAX];
+#ifdef __APPLE__
+  uint32_t sz = sizeof(self);
+  if (_NSGetExecutablePath(self, &sz) != 0) return -1;
+#else
+  ssize_t r = readlink("/proc/self/exe", self, sizeof(self) - 1);
+  if (r <= 0) return -1;
+  self[r] = '\0';
+#endif
+  char *slash = strrchr(self, '/');
+  if (!slash) return -1;
+  *(slash + 1) = '\0';
+  int n = snprintf((char *)buf, (size_t)cap, "%sscreen-kacha", self);
+  return (n > 0 && n < cap) ? n : -1;
+}
+
+MOONBIT_FFI_EXPORT
+int32_t moonbit_screen_kacha_spawn_service(const char *exe, int32_t port) {
+  if (!exe || !*exe || port <= 0) return -1;
+  if (g_svc_pid > 0) {
+    int st = 0;
+    if (waitpid(g_svc_pid, &st, WNOHANG) == 0) {
+      return (int32_t)g_svc_pid;
+    }
+    g_svc_pid = 0;
+  }
+  char pbuf[16];
+  snprintf(pbuf, sizeof(pbuf), "%d", (int)port);
+  pid_t pid = fork();
+  if (pid < 0) return -1;
+  if (pid == 0) {
+    execl(exe, exe, "--port", pbuf, (char *)NULL);
+    _exit(127);
+  }
+  g_svc_pid = pid;
+  return (int32_t)pid;
+}
+
+MOONBIT_FFI_EXPORT
+int32_t moonbit_screen_kacha_stop_service(void) {
+  if (g_svc_pid <= 0) return 0;
+  int st = 0;
+  if (waitpid(g_svc_pid, &st, WNOHANG) == 0) {
+    kill(g_svc_pid, SIGTERM);
+    for (int i = 0; i < 20; i++) {
+      if (waitpid(g_svc_pid, &st, WNOHANG) != 0) {
+        g_svc_pid = 0;
+        return 0;
+      }
+      usleep(100000);
+    }
+    kill(g_svc_pid, SIGKILL);
+    waitpid(g_svc_pid, &st, 0);
+  }
+  g_svc_pid = 0;
+  return 0;
+}
+
+MOONBIT_FFI_EXPORT
+int32_t moonbit_screen_kacha_service_alive(void) {
+  if (g_svc_pid <= 0) return 0;
+  int st = 0;
+  if (waitpid(g_svc_pid, &st, WNOHANG) == 0) return 1;
+  g_svc_pid = 0;
+  return 0;
+}
+
+/* macOS 异步拉起 osascript 弹原生框，不阻塞托盘事件循环。 */
+MOONBIT_FFI_EXPORT
+void moonbit_screen_kacha_async_dialog(const char *title, const char *body, int32_t is_error) {
+#ifdef __APPLE__
+  pid_t pid = fork();
+  if (pid == 0) {
+    setsid();
+    pid_t inner = fork();
+    if (inner != 0) _exit(0);
+    const char *icon = is_error ? "stop" : "note";
+    const char *t = title ? title : "";
+    const char *b = body ? body : "";
+    char script[4096];
+    snprintf(script, sizeof(script),
+             "on run argv\ndisplay alert (item 1 of argv) message (item 2 of argv) as %s\nend run",
+             icon);
+    execl("/usr/bin/osascript", "osascript", "-e", script, t, b, (char *)NULL);
+    _exit(127);
+  }
+  if (pid > 0) {
+    int st = 0;
+    waitpid(pid, &st, 0);
+  }
+#else
+  (void)title; (void)body; (void)is_error;
+#endif
+}
 #endif

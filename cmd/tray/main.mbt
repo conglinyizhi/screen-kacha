@@ -38,6 +38,48 @@ extern "c" fn http_get_raw(
 ) -> Int32 = "moonbit_screen_kacha_http_get"
 
 ///|
+#borrow(buf)
+extern "c" fn sibling_exe_raw(buf : Bytes, cap : Int32) -> Int32 = "moonbit_screen_kacha_sibling_exe"
+
+///|
+#borrow(exe)
+extern "c" fn spawn_service_raw(exe : Bytes, port : Int32) -> Int32 = "moonbit_screen_kacha_spawn_service"
+
+///|
+extern "c" fn stop_service_raw() -> Int32 = "moonbit_screen_kacha_stop_service"
+
+///|
+extern "c" fn service_alive_raw() -> Int32 = "moonbit_screen_kacha_service_alive"
+
+///|
+fn sibling_service_exe() -> String? {
+  let buf = Bytes::makei(4096, fn(_) { 0 })
+  let n = sibling_exe_raw(buf, 4096)
+  if n <= 0 {
+    return None
+  }
+  Some(@utf8.decode_lossy(buf[0:n]))
+}
+
+///|
+fn start_child_service(port : Int32) -> Bool {
+  match sibling_service_exe() {
+    Some(exe) => spawn_service_raw(@util.cstr(exe), port) > 0
+    None => false
+  }
+}
+
+///|
+fn stop_child_service() -> Unit {
+  stop_service_raw() |> ignore
+}
+
+///|
+fn child_service_alive() -> Bool {
+  service_alive_raw() != 0
+}
+
+///|
 fn open_url(url : String) -> Unit {
   open_url_raw(@util.cstr(url)) |> ignore
 }
@@ -216,8 +258,7 @@ fn write_access(lan : Bool, public : Bool, cgnat : Bool) -> Bool {
   }
   // 服务重启失败时，配置文件里已经是新值了，勾选却被回滚，
   // 两边相反，下次服务重启又突然生效。这里把写入也退回去。
-  if @util.is_linux() &&
-    run_status("systemctl --user restart screen-kacha.service") != 0 {
+  if !restart_service(resolve_port(8930)) {
     match old {
       Some(t) => {
         let _ = write_file(access_path(), t)
@@ -297,26 +338,62 @@ fn rewrite_flags(
 ///|
 /// 服务与托盘是否都开机启动。
 fn boot_enabled() -> Bool {
-  let out = capture(
-    "systemctl --user is-enabled screen-kacha.service screen-kacha-tray.service 2>/dev/null | grep -c enabled",
-    64,
-  )
-  @util.parse_int(out.trim(), 0) >= 2
+  if !@util.is_linux() {
+    match
+      @autolaunch.new(
+        "screen-kacha",
+        identifier="io.github.conglinyizhi.screenkacha",
+      ) {
+      Ok(launcher) =>
+        match launcher.is_enabled() {
+          Ok(on) => on
+          Err(_) => false
+        }
+      Err(_) => false
+    }
+  } else {
+    let out = capture(
+      "systemctl --user is-enabled screen-kacha.service screen-kacha-tray.service 2>/dev/null | grep -c enabled",
+      64,
+    )
+    @util.parse_int(out.trim(), 0) >= 2
+  }
 }
 
 ///|
-/// 开/关两个 unit 的开机启动。失败返回 false。
+/// 开/关开机启动。失败返回 false。
 fn set_boot(on : Bool) -> Bool {
-  let verb = if on { "enable" } else { "disable" }
-  run_status(
-    "systemctl --user \{verb} screen-kacha.service screen-kacha-tray.service",
-  ) ==
-  0
+  if !@util.is_linux() {
+    match
+      @autolaunch.new(
+        "screen-kacha",
+        identifier="io.github.conglinyizhi.screenkacha",
+      ) {
+      Ok(launcher) => {
+        let res = if on { launcher.enable() } else { launcher.disable() }
+        match res {
+          Ok(_) => true
+          Err(_) => false
+        }
+      }
+      Err(_) => false
+    }
+  } else {
+    let verb = if on { "enable" } else { "disable" }
+    run_status(
+      "systemctl --user \{verb} screen-kacha.service screen-kacha-tray.service",
+    ) ==
+    0
+  }
 }
 
 ///|
 /// 重启服务。失败返回 false。
-fn restart_service() -> Bool {
+fn restart_service(port : Int32) -> Bool {
+  if !@util.is_linux() {
+    stop_child_service()
+    return start_child_service(port)
+  }
   run_status("systemctl --user restart screen-kacha.service") == 0
 }
 
@@ -346,7 +423,7 @@ fn reauthorize_portal() -> Bool {
     None => "/usr/local/bin"
   }
   sh("setsid '\{bin}/screen-kacha-portal-loop' >/dev/null 2>&1 &")
-  restart_service()
+  restart_service(resolve_port(8930))
 }
 
 ///|
@@ -480,6 +557,13 @@ fn main raise {
   )
   let m = cmd.parse()
   let port = resolve_port(@util.parse_int(@util.pick(m, "port", "8930"), 8930))
+  // 非 Linux（Win/macOS）采用「王车易位」：托盘启动时如果服务还没跑，拉起同目录下的主服务子进程。
+  if !@util.is_linux() && !flag_on(m, "cursor-on") && !flag_on(m, "cursor-off") {
+    let probe = http_get(port, "/health", 512)
+    if probe == "" {
+      let _ = start_child_service(port)
+    }
+  }
   let helper = match @env.get_env_var("HOME") {
     Some(h) => "\{h}/.local/bin/screen-kacha-cursor"
     None => "screen-kacha-cursor"
@@ -520,7 +604,7 @@ fn main raise {
   let mut lan_on = init_lan
   let mut public_on = init_public
   let mut cgnat_on = init_cgnat
-  let mut boot_on = if @util.is_linux() { boot_enabled() } else { false }
+  let mut boot_on = boot_enabled()
   let mut cursor_on = if @util.is_linux() { cursor_pos_fresh() } else { false }
   let has_kwrite = if @util.is_linux() { has("kwriteconfig6") } else { false }
   let mut dnd_off = if @util.is_linux() {
@@ -547,15 +631,17 @@ fn main raise {
         label="额外豁免 100.64/10（内网穿透）",
         checked=cgnat_on,
       ),
+      @systray.TrayMenuItem::checkbox(
+        id="boot",
+        label=if @util.is_linux() {
+          "开机启动（使用 systemd）"
+        } else {
+          "开机启动"
+        },
+        checked=boot_on,
+      ),
     ]
     if @util.is_linux() {
-      items.push(
-        @systray.TrayMenuItem::checkbox(
-          id="boot",
-          label="开机启动（使用 systemd）",
-          checked=boot_on,
-        ),
-      )
       items.push(@systray.TrayMenuItem::separator())
       items.push(
         @systray.TrayMenuItem::checkbox(
@@ -583,10 +669,12 @@ fn main raise {
           label="重新授权屏幕共享…",
         ),
       )
-      items.push(
-        @systray.TrayMenuItem::normal(id="restart", label="重启服务"),
-      )
+    } else {
+      items.push(@systray.TrayMenuItem::separator())
     }
+    items.push(
+      @systray.TrayMenuItem::normal(id="restart", label="重启服务"),
+    )
     items.push(@systray.TrayMenuItem::separator())
     items.push(
       @systray.TrayMenuItem::normal(
@@ -615,6 +703,8 @@ fn main raise {
     if should_stop() != 0 {
       if @util.is_linux() {
         cursor_tracking_off()
+      } else {
+        stop_child_service()
       }
       remove_tray_owner()
       t.destroy()
@@ -741,9 +831,9 @@ fn main raise {
             )
           }
         MenuItemClick("restart") =>
-          if !restart_service() {
+          if !restart_service(port) {
             alert(
-              "重启服务失败", "systemctl 调用返回了非零退出码。可以用 systemctl --user status screen-kacha 看看状态。",
+              "重启服务失败", "重启截图服务进程失败，请确认 screen-kacha 与托盘在同一目录。",
               "service",
             )
           }
@@ -751,6 +841,7 @@ fn main raise {
           if @util.is_linux() {
             quit_and_stop_units()
           } else {
+            stop_child_service()
             remove_tray_owner()
           }
           t.destroy()
@@ -765,6 +856,7 @@ fn main raise {
       poll_icon(t, port)
       write_tray_owner()
     }
+    let _ = child_service_alive()
     sleep_ms(50)
   }
   remove_tray_owner()
