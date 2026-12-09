@@ -558,6 +558,11 @@ test "enable_pipewire 清掉拉模式残留失败计数与报错" {
   store.record_fail("spectacle 失败")
   assert_eq(store.fails_consecutive(), 1)
   assert_eq(store.err(), "spectacle 失败")
+  if !@util.is_linux() {
+    assert_false(store.enable_pipewire(0))
+    assert_eq(store.fails_consecutive(), 1)
+    return
+  }
   assert_true(store.enable_pipewire(0))
   store.pw_state.stream.disconnect()
   assert_eq(store.fails_consecutive(), 0)

@@ -116,8 +116,15 @@ test "state_dir 认 XDG_STATE_HOME" {
 
 ///|
 test "named instance default paths do not collide" {
-  assert_eq(default_shm("default"), "/tmp/screen-kacha")
-  assert_eq(default_shm("capture-b"), "/tmp/screen-kacha-capture-b")
+  if @util.is_windows() {
+    let d0 = default_shm("default")
+    let db = default_shm("capture-b")
+    assert_true(d0 != db)
+    assert_eq(db, "\{d0}-capture-b")
+  } else {
+    assert_eq(default_shm("default"), "/tmp/screen-kacha")
+    assert_eq(default_shm("capture-b"), "/tmp/screen-kacha-capture-b")
+  }
   assert_eq(
     @util.instance_state_dir_with(
       Some("/state"),
