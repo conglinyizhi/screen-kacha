@@ -37,7 +37,6 @@ static struct {
   int loaded;
   struct jpeg_error_mgr *(*jpeg_std_error)(struct jpeg_error_mgr *);
   void (*jpeg_CreateCompress)(j_compress_ptr, int, size_t);
-  void (*jpeg_stdio_dest)(j_compress_ptr, FILE *);
   void (*jpeg_set_defaults)(j_compress_ptr);
   void (*jpeg_set_quality)(j_compress_ptr, int, boolean);
   void (*jpeg_start_compress)(j_compress_ptr, boolean);
@@ -45,7 +44,7 @@ static struct {
   void (*jpeg_finish_compress)(j_compress_ptr);
   void (*jpeg_destroy_compress)(j_compress_ptr);
   void (*jpeg_CreateDecompress)(j_decompress_ptr, int, size_t);
-  void (*jpeg_stdio_src)(j_decompress_ptr, FILE *);
+  boolean (*jpeg_resync_to_restart)(j_decompress_ptr, int);
   int (*jpeg_read_header)(j_decompress_ptr, boolean);
   boolean (*jpeg_start_decompress)(j_decompress_ptr);
   JDIMENSION (*jpeg_read_scanlines)(j_decompress_ptr, JSAMPARRAY, JDIMENSION);
@@ -54,7 +53,9 @@ static struct {
   png_structp (*png_create_read_struct)(png_const_charp, png_voidp, png_error_ptr, png_error_ptr);
   png_infop (*png_create_info_struct)(png_const_structrp);
   void (*png_destroy_read_struct)(png_structpp, png_infopp, png_infopp);
-  void (*png_init_io)(png_structrp, png_FILE_p);
+  void (*png_set_read_fn)(png_structrp, png_voidp, png_rw_ptr);
+  png_voidp (*png_get_io_ptr)(png_const_structrp);
+  png_voidp (*png_get_error_ptr)(png_const_structrp);
   void (*png_read_info)(png_structrp, png_infop);
   png_uint_32 (*png_get_IHDR)(png_const_structrp, png_const_infop, png_uint_32 *, png_uint_32 *, int *, int *, int *, int *, int *);
   void (*png_set_strip_16)(png_structrp);
@@ -65,7 +66,6 @@ static struct {
   size_t (*png_get_rowbytes)(png_const_structrp, png_const_infop);
   void (*png_read_image)(png_structrp, png_bytepp);
   void (*png_read_end)(png_structrp, png_infop);
-  jmp_buf *(*png_set_longjmp_fn)(png_structrp, png_longjmp_ptr, size_t);
   size_t (*WebPEncodeRGB)(const uint8_t *, int, int, int, float, uint8_t **);
   void (*WebPFree)(void *);
 } img_fn;
@@ -130,7 +130,6 @@ static int img_load(void) {
 } while (0)
   IMG_SYM(hj, jpeg_std_error);
   IMG_SYM(hj, jpeg_CreateCompress);
-  IMG_SYM(hj, jpeg_stdio_dest);
   IMG_SYM(hj, jpeg_set_defaults);
   IMG_SYM(hj, jpeg_set_quality);
   IMG_SYM(hj, jpeg_start_compress);
@@ -138,7 +137,7 @@ static int img_load(void) {
   IMG_SYM(hj, jpeg_finish_compress);
   IMG_SYM(hj, jpeg_destroy_compress);
   IMG_SYM(hj, jpeg_CreateDecompress);
-  IMG_SYM(hj, jpeg_stdio_src);
+  IMG_SYM(hj, jpeg_resync_to_restart);
   IMG_SYM(hj, jpeg_read_header);
   IMG_SYM(hj, jpeg_start_decompress);
   IMG_SYM(hj, jpeg_read_scanlines);
@@ -147,7 +146,9 @@ static int img_load(void) {
   IMG_SYM(hp, png_create_read_struct);
   IMG_SYM(hp, png_create_info_struct);
   IMG_SYM(hp, png_destroy_read_struct);
-  IMG_SYM(hp, png_init_io);
+  IMG_SYM(hp, png_set_read_fn);
+  IMG_SYM(hp, png_get_io_ptr);
+  IMG_SYM(hp, png_get_error_ptr);
   IMG_SYM(hp, png_read_info);
   IMG_SYM(hp, png_get_IHDR);
   IMG_SYM(hp, png_set_strip_16);
@@ -158,7 +159,6 @@ static int img_load(void) {
   IMG_SYM(hp, png_get_rowbytes);
   IMG_SYM(hp, png_read_image);
   IMG_SYM(hp, png_read_end);
-  IMG_SYM(hp, png_set_longjmp_fn);
   IMG_SYM(hw, WebPEncodeRGB);
   IMG_SYM(hw, WebPFree);
 #undef IMG_SYM
@@ -446,6 +446,135 @@ static void jpeg_fail(j_common_ptr cinfo) {
 
 static void jpeg_quiet(j_common_ptr cinfo) { (void)cinfo; }
 
+/* ---- 跨 CRT 的 FILE* I/O 回调 --------------------------------------------
+ * Windows 下主程序编译用 /MT（静态 CRT），vcpkg 的 libjpeg/libpng DLL 用 /MD
+ * （ucrtbase.dll），两者 FILE* 结构不能混用。改用自定义 destination/source/read
+ * 回调，在主程序这一侧做 fread/fwrite，DLL 侧完全不碰 FILE*。
+ */
+#define IMG_IO_BUF_SIZE 16384
+
+typedef struct {
+  struct jpeg_destination_mgr pub;
+  FILE *fp;
+  JOCTET buf[IMG_IO_BUF_SIZE];
+  int write_failed;
+} img_jpeg_dest;
+
+static void img_jpeg_init_dest(j_compress_ptr cinfo) {
+  img_jpeg_dest *d = (img_jpeg_dest *)cinfo->dest;
+  d->pub.next_output_byte = d->buf;
+  d->pub.free_in_buffer = IMG_IO_BUF_SIZE;
+}
+
+static boolean img_jpeg_empty_output(j_compress_ptr cinfo) {
+  img_jpeg_dest *d = (img_jpeg_dest *)cinfo->dest;
+  if (fwrite(d->buf, 1, IMG_IO_BUF_SIZE, d->fp) != IMG_IO_BUF_SIZE) {
+    d->write_failed = 1;
+    jpeg_fail((j_common_ptr)cinfo);
+  }
+  d->pub.next_output_byte = d->buf;
+  d->pub.free_in_buffer = IMG_IO_BUF_SIZE;
+  return TRUE;
+}
+
+static void img_jpeg_term_dest(j_compress_ptr cinfo) {
+  img_jpeg_dest *d = (img_jpeg_dest *)cinfo->dest;
+  size_t left = IMG_IO_BUF_SIZE - d->pub.free_in_buffer;
+  if (left > 0) {
+    if (fwrite(d->buf, 1, left, d->fp) != left) {
+      d->write_failed = 1;
+      jpeg_fail((j_common_ptr)cinfo);
+    }
+  }
+  if (fflush(d->fp) != 0) {
+    d->write_failed = 1;
+    jpeg_fail((j_common_ptr)cinfo);
+  }
+}
+
+static void img_jpeg_setup_dest(j_compress_ptr cinfo, img_jpeg_dest *d, FILE *fp) {
+  d->fp = fp;
+  d->write_failed = 0;
+  d->pub.init_destination = img_jpeg_init_dest;
+  d->pub.empty_output_buffer = img_jpeg_empty_output;
+  d->pub.term_destination = img_jpeg_term_dest;
+  d->pub.next_output_byte = d->buf;
+  d->pub.free_in_buffer = IMG_IO_BUF_SIZE;
+  cinfo->dest = &d->pub;
+}
+
+typedef struct {
+  struct jpeg_source_mgr pub;
+  FILE *fp;
+  JOCTET buf[IMG_IO_BUF_SIZE];
+  JOCTET eoi[2];
+} img_jpeg_src;
+
+static void img_jpeg_init_src(j_decompress_ptr cinfo) {
+  img_jpeg_src *s = (img_jpeg_src *)cinfo->src;
+  s->pub.bytes_in_buffer = 0;
+  s->pub.next_input_byte = s->buf;
+}
+
+static boolean img_jpeg_fill_input(j_decompress_ptr cinfo) {
+  img_jpeg_src *s = (img_jpeg_src *)cinfo->src;
+  size_t n = fread(s->buf, 1, IMG_IO_BUF_SIZE, s->fp);
+  if (n == 0) {
+    s->eoi[0] = (JOCTET)0xFF;
+    s->eoi[1] = (JOCTET)JPEG_EOI;
+    s->pub.next_input_byte = s->eoi;
+    s->pub.bytes_in_buffer = 2;
+  } else {
+    s->pub.next_input_byte = s->buf;
+    s->pub.bytes_in_buffer = n;
+  }
+  return TRUE;
+}
+
+static void img_jpeg_skip_input(j_decompress_ptr cinfo, long num_bytes) {
+  img_jpeg_src *s = (img_jpeg_src *)cinfo->src;
+  if (num_bytes <= 0) return;
+  while (num_bytes > (long)s->pub.bytes_in_buffer) {
+    num_bytes -= (long)s->pub.bytes_in_buffer;
+    img_jpeg_fill_input(cinfo);
+  }
+  s->pub.next_input_byte += (size_t)num_bytes;
+  s->pub.bytes_in_buffer -= (size_t)num_bytes;
+}
+
+static void img_jpeg_term_src(j_decompress_ptr cinfo) { (void)cinfo; }
+
+static void img_jpeg_setup_src(j_decompress_ptr cinfo, img_jpeg_src *s, FILE *fp) {
+  s->fp = fp;
+  s->pub.init_source = img_jpeg_init_src;
+  s->pub.fill_input_buffer = img_jpeg_fill_input;
+  s->pub.skip_input_data = img_jpeg_skip_input;
+  s->pub.resync_to_restart = img_fn.jpeg_resync_to_restart;
+  s->pub.term_source = img_jpeg_term_src;
+  s->pub.bytes_in_buffer = 0;
+  s->pub.next_input_byte = NULL;
+  cinfo->src = &s->pub;
+}
+
+static void img_png_read_cb(png_structp png_ptr, png_bytep data, size_t length) {
+  FILE *fp = (FILE *)img_fn.png_get_io_ptr(png_ptr);
+  if (fp == NULL || fread(data, 1, length, fp) != length) {
+    jmp_buf *jb = (jmp_buf *)img_fn.png_get_error_ptr(png_ptr);
+    if (jb != NULL) longjmp(*jb, 1);
+  }
+}
+
+static void img_png_err_cb(png_structp png_ptr, png_const_charp msg) {
+  (void)msg;
+  jmp_buf *jb = (jmp_buf *)img_fn.png_get_error_ptr(png_ptr);
+  if (jb != NULL) longjmp(*jb, 1);
+}
+
+static void img_png_warn_cb(png_structp png_ptr, png_const_charp msg) {
+  (void)png_ptr;
+  (void)msg;
+}
+
 static int encode_bgra(const uint8_t *bgra, int w, int h, int dst_w,
                        int quality, int webp, const char *out_path) {
   if (img_load() != 0) return 7;
@@ -503,6 +632,7 @@ static int encode_bgra(const uint8_t *bgra, int w, int h, int dst_w,
   FILE *volatile fp = NULL;
   volatile int created = 0;
   int failed = 0;
+  img_jpeg_dest jdest;
   if (setjmp(jerr.jb)) {
     failed = 1;
   } else {
@@ -514,7 +644,7 @@ static int encode_bgra(const uint8_t *bgra, int w, int h, int dst_w,
       free(rgb);
       return 4;
     }
-    img_fn.jpeg_stdio_dest(&cinfo, fp);
+    img_jpeg_setup_dest(&cinfo, &jdest, fp);
     cinfo.image_width = (JDIMENSION)dw;
     cinfo.image_height = (JDIMENSION)dh;
     cinfo.input_components = 3;
@@ -617,9 +747,10 @@ static uint8_t *decode_jpeg_bgra(const char *path, int *out_w, int *out_h) {
     return NULL;
   }
 
+  img_jpeg_src jsrc;
   img_fn.jpeg_CreateDecompress(&cinfo, JPEG_LIB_VERSION, (size_t)sizeof(struct jpeg_decompress_struct));
   created = 1;
-  img_fn.jpeg_stdio_src(&cinfo, fp);
+  img_jpeg_setup_src(&cinfo, &jsrc, fp);
   img_fn.jpeg_read_header(&cinfo, TRUE);
   cinfo.out_color_space = JCS_RGB;
   img_fn.jpeg_start_decompress(&cinfo);
@@ -675,8 +806,9 @@ static uint8_t *decode_png_rgba(const char *path, int *out_w, int *out_h) {
   FILE *fp = fopen(path, "rb");
   if (fp == NULL) return NULL;
 
-  png_structp png = img_fn.png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL,
-                                           NULL);
+  jmp_buf png_jb;
+  png_structp png = img_fn.png_create_read_struct(PNG_LIBPNG_VER_STRING, &png_jb,
+                                                  img_png_err_cb, img_png_warn_cb);
   if (png == NULL) {
     fclose(fp);
     return NULL;
@@ -692,7 +824,7 @@ static uint8_t *decode_png_rgba(const char *path, int *out_w, int *out_h) {
    * 否则 longjmp 回来拿去 free 的是不确定值。 */
   uint8_t * volatile buf = NULL;
   png_bytep * volatile rows = NULL;
-  if (setjmp((*img_fn.png_set_longjmp_fn((png), longjmp, sizeof(jmp_buf))))) {
+  if (setjmp(png_jb)) {
     img_fn.png_destroy_read_struct(&png, &info, NULL);
     fclose(fp);
     free(buf);
@@ -700,7 +832,7 @@ static uint8_t *decode_png_rgba(const char *path, int *out_w, int *out_h) {
     return NULL;
   }
 
-  img_fn.png_init_io(png, fp);
+  img_fn.png_set_read_fn(png, fp, img_png_read_cb);
   img_fn.png_read_info(png, info);
 
   png_uint_32 w = 0;
@@ -948,9 +1080,10 @@ static int jpeg_header_dims(const char *path, int *out_w, int *out_h) {
   }
   fp = fopen(path, "rb");
   if (fp == NULL) return 1;
+  img_jpeg_src jsrc;
   img_fn.jpeg_CreateDecompress(&cinfo, JPEG_LIB_VERSION, (size_t)sizeof(struct jpeg_decompress_struct));
   created = 1;
-  img_fn.jpeg_stdio_src(&cinfo, fp);
+  img_jpeg_setup_src(&cinfo, &jsrc, fp);
   img_fn.jpeg_read_header(&cinfo, TRUE);
   *out_w = (int)cinfo.image_width;
   *out_h = (int)cinfo.image_height;
