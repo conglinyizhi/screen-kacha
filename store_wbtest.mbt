@@ -553,18 +553,38 @@ async test "失败原因：journal 查不到时退化成空串" {
 
 ///|
 /// 从拉模式（比如熄屏期间 spectacle 失败）切回 PipeWire 时，要清掉残留的连续失败计数和报错。
-test "enable_pipewire 清掉拉模式残留失败计数与报错" {
+///
+/// 断言直接落在 `clear_pull_failures` 上：`enable_pipewire` 要先真的连上流才会
+/// 走到清零，而 CI 机器上没有 PipeWire 守护进程，那条成功路径在 CI 上走不到。
+/// 这里只管语义，`enable_pipewire` 是否真的调了它由下面那条用例盯着。
+test "clear_pull_failures 清掉拉模式残留失败计数与报错" {
+  let store = Store::new(shot="/tmp/ssmb-enable-pw-test.jpg")
+  store.record_fail("spectacle 失败")
+  store.record_fail("又坏一次")
+  assert_eq(store.fails_consecutive(), 2)
+  assert_eq(store.err(), "又坏一次")
+  store.clear_pull_failures()
+  assert_eq(store.fails_consecutive(), 0)
+  assert_eq(store.err(), "")
+}
+
+///|
+/// 切回 PipeWire 的两条分支：连上了就清掉拉模式的失败状态，连不上就别动它。
+///
+/// 本地有 PipeWire 守护进程时走前半段，CI 上走后半段。两边都是真实行为的断言，
+/// 不靠环境假装成功。
+test "enable_pipewire 按连接结果分别处理残留状态" {
   let store = Store::new(shot="/tmp/ssmb-enable-pw-test.jpg")
   store.record_fail("spectacle 失败")
   assert_eq(store.fails_consecutive(), 1)
   assert_eq(store.err(), "spectacle 失败")
-  if !@util.is_linux() {
-    assert_false(store.enable_pipewire(0))
+  if store.enable_pipewire(0) {
+    store.pw_state.stream.disconnect()
+    assert_eq(store.fails_consecutive(), 0)
+    assert_eq(store.err(), "")
+  } else {
+    // 没有守护进程：这条路径不该谎报恢复，旧的失败原因要留着
     assert_eq(store.fails_consecutive(), 1)
-    return
+    assert_eq(store.err(), "spectacle 失败")
   }
-  assert_true(store.enable_pipewire(0))
-  store.pw_state.stream.disconnect()
-  assert_eq(store.fails_consecutive(), 0)
-  assert_eq(store.err(), "")
 }
