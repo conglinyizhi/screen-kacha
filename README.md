@@ -2,12 +2,7 @@
 
 本机屏幕的 HTTP 快照服务，MoonBit 重写版。版本从 v0.1 起，与 Python 版并行存在。
 
-## 状态
-
-v0.1，自己日常在用。核心链路（PipeWire 取帧 → HTTP 快照）、托盘指示灯、
-访问控制、systemd 集成都已落地；有单元测试和端到端冒烟，CI 跑同样的命令。
-
-平台上分两档：
+## 平台支持
 
 - **Linux（KDE Wayland）**：主力平台。取帧、托盘、光标标记、systemd 集成
   都在这台机器上长期跑着。
@@ -15,7 +10,19 @@ v0.1，自己日常在用。核心链路（PipeWire 取帧 → HTTP 快照）、
   都接了，编译和单元测试在 `Cross-Platform Check` 里过。还没在实体 Windows
   或 macOS 桌面上跑过真机抓屏和托盘交互，接口和帧目录布局也可能变。
 
-还没做的：没有打包成发行版包。
+## 依赖
+
+编译需要：
+
+- MoonBit 工具链
+- libpipewire 头文件（`pipewire-0.3`、`spa-0.2`）
+- **libjpeg**、**libwebp**、**libpng**（moonimage 用）
+
+运行需要：
+
+- PipeWire（取帧）
+- xdg-desktop-portal + KDE 后端（屏幕共享授权）
+- 不需要 ImageMagick，也不需要任何外部图像程序
 
 ## 一个二进制就能跑
 
@@ -97,6 +104,7 @@ moon run cmd/embedgen -- embedded_gen.mbt \
 ## 安装
 
 ```bash
+# 这个指令仅在 Linux 系统下尝试过
 moon build --target native --release cmd/main cmd/tray cmd/portal
 ./install.sh --start
 ```
@@ -196,20 +204,6 @@ PSNR 在 33–37（原尺寸 49），视觉上基本看不出，文件反而略�
 依赖只有 libjpeg（BSD/IJG）、libwebp（BSD-3）和 libpng（libpng License），都不传染。
 **没有用 libswscale**：部分发行版的 ffmpeg 是 GPL-3.0，会带来许可证问题，
 那点像素算术自己写更省心。详见 `THIRD-PARTY.md`。
-
-## 依赖
-
-编译需要：
-
-- MoonBit 工具链
-- libpipewire 头文件（`pipewire-0.3`、`spa-0.2`）
-- **libjpeg**、**libwebp**、**libpng**（moonimage 用）
-
-运行需要：
-
-- PipeWire（取帧）
-- xdg-desktop-portal + KDE 后端（屏幕共享授权）
-- 不需要 ImageMagick，也不需要任何外部图像程序
 
 ## 不依赖外部图像程序
 
